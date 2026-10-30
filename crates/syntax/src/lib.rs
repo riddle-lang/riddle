@@ -4,7 +4,8 @@ mod syntax_kind;
 
 pub use syntax_kind::SyntaxKind;
 
-use rowan::Language;
+use crate::lexer::lex;
+use rowan::{GreenNode, Language, TextRange, TextSize};
 
 /// 语言标识
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,10 +27,50 @@ pub type SyntaxNode = rowan::SyntaxNode<RiddleLang>;
 pub type SyntaxToken = rowan::SyntaxToken<RiddleLang>;
 pub type SyntaxElement = rowan::SyntaxElement<RiddleLang>;
 
+#[derive(Debug, Clone)]
+pub struct TextEdit {
+    pub delete: std::ops::Range<usize>,
+    pub insert: String,
+}
+
+impl TextEdit {
+    /// Get the offset caused by the edit
+    pub fn delta(&self) -> isize {
+        self.insert.len() as isize - (self.delete.end - self.delete.start) as isize
+    }
+
+    pub fn range(&self) -> TextRange {
+        TextRange::new(
+            (self.delete.start as u32).into(),
+            (self.delete.end as u32).into(),
+        )
+    }
+}
+
+fn byte_range(r: TextRange) -> std::ops::Range<usize> {
+    u32::from(r.start()) as usize..u32::from(r.end()) as usize
+}
+
+/// Apply an edit to get new text
+pub fn splice_str(text: &str, edit: &TextEdit) -> String {
+    let mut out = String::with_capacity(text.len() + edit.insert.len());
+    out.push_str(&text[..edit.delete.start]);
+    out.push_str(&edit.insert);
+    out.push_str(&text[edit.delete.end..]);
+    out
+}
+
+fn shift_covered(range: TextRange, edit: &TextEdit) -> TextRange {
+    debug_assert!(TextSize::from(edit.delete.start as u32) >= range.start());
+    debug_assert!(TextSize::from(edit.delete.end as u32) <= range.end());
+    let new_end = (u32::from(range.end()) as isize + edit.delta()) as u32;
+    TextRange::new(range.start(), new_end.into())
+}
+
 /// 一次解析的结果
 #[derive(Debug, Clone)]
 pub struct Parse {
-    green: rowan::GreenNode,
+    green: GreenNode,
     errors: Vec<ParseError>,
 }
 
@@ -52,6 +93,166 @@ impl Parse {
     pub fn ok(&self) -> bool {
         self.errors.is_empty()
     }
+
+    pub fn reparse(&self, old_text: &str, edit: &TextEdit) -> (Parse, bool) {
+        if let Some(p) = self.reparse_trivia_token(edit) {
+            return (p, false);
+        }
+        (self.reparse_subtree(old_text, edit), true)
+    }
+
+    /// If the character being edited is a trivia-token, it will have no effect on the meaning.
+    fn reparse_trivia_token(&self, edit: &TextEdit) -> Option<Parse> {
+        let root = self.syntax_node();
+        let token = match root.covering_element(edit.range()) {
+            SyntaxElement::Token(t) => t,
+            SyntaxElement::Node(_) => return None,
+        };
+        if token.kind() != SyntaxKind::Whitespace && token.kind() != SyntaxKind::Comment {
+            return None;
+        }
+        let t_start = byte_range(token.text_range()).start;
+        let local = TextEdit {
+            delete: (edit.delete.start - t_start)..(edit.delete.end - t_start),
+            insert: edit.insert.clone(),
+        };
+        let new_text = splice_str(token.text(), &local);
+        if !new_text.chars().all(char::is_whitespace) {
+            return None;
+        }
+        let new_root = token.replace_with(rowan::GreenToken::new(token.kind().to_raw(), &new_text));
+
+        Some(Parse {
+            green: new_root,
+            errors: self.errors.clone(),
+        })
+    }
+
+    /// Try to find a safe ancestor node
+    fn safe_ancestor(mut node: SyntaxNode) -> SyntaxNode {
+        loop {
+            match node.kind() {
+                SyntaxKind::Block | SyntaxKind::Function | SyntaxKind::SourceFile => return node,
+                _ => match node.parent() {
+                    Some(p) => node = p,
+                    None => return node,
+                },
+            }
+        }
+    }
+
+    fn merge_errors(
+        old: &[ParseError],
+        new: &[ParseError],
+        old_region: TextRange,
+        new_region: TextRange,
+    ) -> Vec<ParseError> {
+        let delta = u32::from(new_region.end()) as isize - u32::from(old_region.end()) as isize;
+        let mut out = vec![];
+
+        for e in old {
+            let start = TextSize::from(e.range.start as u32);
+            let end = TextSize::from(e.range.end as u32);
+
+            if start >= old_region.start() && end <= old_region.end() {
+                continue;
+            }
+
+            let shift = if start >= old_region.end() { delta } else { 0 };
+            out.push(ParseError {
+                message: e.message.clone(),
+                range: ((u32::from(start) as isize + shift) as usize)
+                    ..((u32::from(end) as isize + shift) as usize),
+            })
+        }
+
+        let base = u32::from(new_region.start()) as usize;
+
+        for e in new {
+            out.push(ParseError {
+                message: e.message.clone(),
+                range: (e.range.start + base)..(e.range.end + base),
+            })
+        }
+
+        out
+    }
+
+    fn reparse_subtree(&self, old_text: &str, edit: &TextEdit) -> Parse {
+        let root = self.syntax_node();
+        // 定位
+        let hit = match root.covering_element(edit.range()) {
+            SyntaxElement::Node(n) => n,
+            SyntaxElement::Token(t) => t.parent().unwrap_or_else(|| root.clone()),
+        };
+        let target = Self::safe_ancestor(hit);
+
+        let new_text = splice_str(old_text, edit);
+        let new_t = shift_covered(target.text_range(), edit);
+        let region = &new_text[byte_range(new_t)];
+
+        let kind = match target.kind() {
+            SyntaxKind::SourceFile => return parse(&new_text),
+            SyntaxKind::Function => RegionKind::Function,
+            SyntaxKind::Block => RegionKind::Block,
+            _ => return parse(&new_text),
+        };
+
+        let region_parse = region_parse(kind, region);
+        let new_root = target.replace_with(region_parse.green.clone());
+
+        let errors = Self::merge_errors(
+            &self.errors,
+            region_parse.errors(),
+            target.text_range(),
+            new_t,
+        );
+
+        Parse {
+            green: new_root,
+            errors,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RegionKind {
+    Function,
+    Block,
+}
+
+impl Into<SyntaxKind> for RegionKind {
+    fn into(self) -> SyntaxKind {
+        match self {
+            RegionKind::Function => SyntaxKind::Function,
+            RegionKind::Block => SyntaxKind::Block,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RegionParse {
+    green: GreenNode,
+    errors: Vec<ParseError>,
+}
+
+impl RegionParse {
+    pub fn green(&self) -> &GreenNode {
+        &self.green
+    }
+
+    pub fn syntax_node(&self) -> SyntaxNode {
+        SyntaxNode::new_root(self.green.clone())
+    }
+
+    pub fn errors(&self) -> &[ParseError] {
+        self.errors.as_slice()
+    }
+}
+
+pub fn region_parse(kind: RegionKind, text: &str) -> RegionParse {
+    let tokens = lex(text);
+    parser::parse_region(kind, text, &tokens)
 }
 
 /// 解析入口

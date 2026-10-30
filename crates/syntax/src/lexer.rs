@@ -42,6 +42,7 @@ pub fn lex(text: &str) -> Vec<Token> {
                 match &text[start..pos] {
                     "fun" => SyntaxKind::KwFun,
                     "let" => SyntaxKind::KwLet,
+                    "i32" => SyntaxKind::I32,
                     _ => SyntaxKind::Ident,
                 }
             }
@@ -58,6 +59,10 @@ pub fn lex(text: &str) -> Vec<Token> {
             b'+' => {
                 pos += 1;
                 SyntaxKind::Plus
+            }
+            b'-' if bytes.get(pos + 1) == Some(&b'>') => {
+                pos += 2;
+                SyntaxKind::Arrow
             }
             b'-' => {
                 pos += 1;
@@ -94,6 +99,14 @@ pub fn lex(text: &str) -> Vec<Token> {
             b';' => {
                 pos += 1;
                 SyntaxKind::Semicolon
+            }
+            b':' => {
+                pos += 1;
+                SyntaxKind::Colon
+            }
+            b',' => {
+                pos += 1;
+                SyntaxKind::Comma
             }
             _ => {
                 pos += 1;

@@ -1,15 +1,17 @@
-use riddle_syntax::{SyntaxNode, SyntaxKind};
 use crate::AstNode;
+use riddle_syntax::{SyntaxKind, SyntaxNode};
+use std::path::Iter;
 
 macro_rules! ast_node {
     ($name:ident, $kind:ident) => {
-        pub struct $name{
-            syntax: SyntaxNode
+        #[derive(Debug)]
+        pub struct $name {
+            syntax: SyntaxNode,
         }
 
-        impl AstNode for $name{
+        impl AstNode for $name {
             fn cast(node: SyntaxNode) -> Option<Self> {
-                (node.kind() == SyntaxKind::$kind).then_some(Self { syntax: node } )
+                (node.kind() == SyntaxKind::$kind).then_some(Self { syntax: node })
             }
             fn syntax(&self) -> &SyntaxNode {
                 &self.syntax
@@ -18,18 +20,47 @@ macro_rules! ast_node {
     };
 }
 
+ast_node!(NodeSourceFile, SourceFile);
+impl NodeSourceFile {
+    pub fn items(&self) -> impl Iterator<Item = NodeItem> + '_ {
+        self.syntax.children().filter_map(NodeItem::cast)
+    }
+}
+
 ast_node!(NodeName, Name);
-impl NodeName{
-    fn text(&self) -> String{
+impl NodeName {
+    fn text(&self) -> String {
         self.syntax.to_string()
     }
 }
 
-ast_node!(NodeFunc, Function);
-impl NodeFunc{
-    fn name(&self) -> Option<NodeName>{
-        self.child()
+// ==== Items ====
+
+#[derive(Debug)]
+pub enum NodeItem {
+    Function(NodeFunc),
+}
+
+impl AstNode for NodeItem {
+    fn cast(node: SyntaxNode) -> Option<Self> {
+        Some(match node.kind() {
+            SyntaxKind::Function => Self::Function(NodeFunc::cast(node)?),
+            _ => return None,
+        })
     }
 
-
+    fn syntax(&self) -> &SyntaxNode {
+        match self {
+            NodeItem::Function(f) => f.syntax(),
+        }
+    }
 }
+
+ast_node!(NodeFunc, Function);
+impl NodeFunc {
+    fn name(&self) -> Option<NodeName> {
+        self.child()
+    }
+}
+
+// ==== Type ====

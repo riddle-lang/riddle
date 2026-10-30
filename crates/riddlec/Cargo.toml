@@ -7,5 +7,7 @@ edition.workspace = true
 anyhow.workspace = true
 annotate-snippets.workspace = true
 clap.workspace = true
+
 riddle-syntax.workspace = true
 riddle-ast.workspace = true
+utils.workspace = true

@@ -1,5 +1,5 @@
 use crate::lexer::Token;
-use crate::{Parse, ParseError, SyntaxKind};
+use crate::{Parse, ParseError, RegionKind, RegionParse, SyntaxKind};
 use rowan::GreenNodeBuilder;
 use std::cell::Cell;
 use std::ops::Range;
@@ -230,6 +230,12 @@ impl Parser<'_> {
         self.errors.push(ParseError { message, range });
     }
 
+    fn insert_missing(&mut self, kind: SyntaxKind) {
+        self.error_no_bump(format!("expected {kind}, found {}", self.current()));
+        let m = self.start();
+        m.complete(self, SyntaxKind::ErrorNode);
+    }
+
     /// Opens a node whose kind is backpatched later via `Marker::complete`.
     fn start(&mut self) -> Marker {
         let pos = self.events.len();
@@ -256,7 +262,7 @@ impl Parser<'_> {
         m.complete(self, SyntaxKind::ErrorNode);
     }
 
-    // --- grammar rules ---
+    // ==== grammar rules ====
 
     fn parse_file(&mut self) {
         let m = self.start();
@@ -270,6 +276,8 @@ impl Parser<'_> {
         m.complete(self, SyntaxKind::SourceFile);
     }
 
+    // ==== Item ====
+
     fn parse_item(&mut self) {
         match self.current() {
             SyntaxKind::KwFun => self.parse_item_func(),
@@ -277,13 +285,19 @@ impl Parser<'_> {
         }
     }
 
+    // Since we needed to implement a region parser, we split up Maker
     fn parse_item_func(&mut self) {
         let m = self.start();
+        self.parse_item_func_inner();
+        m.complete(self, SyntaxKind::Function);
+    }
+
+    fn parse_item_func_inner(&mut self){
         self.expect(SyntaxKind::KwFun);
         self.parse_name("<function name>");
         self.parse_param_list();
+        if self.current() == SyntaxKind::Arrow { self.parse_type(); }
         self.parse_block();
-        m.complete(self, SyntaxKind::Function);
     }
 
     fn parse_name(&mut self, what: &str) {
@@ -296,16 +310,31 @@ impl Parser<'_> {
     fn parse_param_list(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::LParen);
-        while !self.at(SyntaxKind::RParen) && !self.at(SyntaxKind::Eof) {
-            if self.at(SyntaxKind::Ident) {
-                self.parse_name("<parameter name>");
-            } else {
-                self.error("expected parameter or `)`".into());
+        loop {
+            match self.current() {
+                SyntaxKind::RParen => { self.bump(); break; }
+                SyntaxKind::Eof => { self.insert_missing(SyntaxKind::RParen); break; }
+                SyntaxKind::Ident => {
+                    self.parse_param();
+                    if !self.eat(SyntaxKind::Comma) && !self.at(SyntaxKind::RParen) {
+                        self.insert_missing(SyntaxKind::Comma);
+                    }
+                }
+                _ => { self.error("expected parameter or `)`".into()); }
             }
         }
-        self.expect(SyntaxKind::RParen);
         m.complete(self, SyntaxKind::ParamList);
     }
+
+    fn parse_param(&mut self) {
+        let m = self.start();
+        self.parse_name("<parameter name>");
+        self.expect(SyntaxKind::Colon);
+        self.parse_type();
+        m.complete(self, SyntaxKind::Param);
+    }
+
+    // ==== Statement ====
 
     fn parse_stmt(&mut self) {
         match self.current() {
@@ -314,8 +343,14 @@ impl Parser<'_> {
         }
     }
 
+    // Since we needed to implement a region parser, we split up Maker
     fn parse_block(&mut self) {
         let m = self.start();
+        self.block_inner();
+        m.complete(self, SyntaxKind::Block);
+    }
+
+    fn block_inner(&mut self) {
         self.expect(SyntaxKind::LBrace);
         loop {
             self.eat_trivia();
@@ -325,7 +360,6 @@ impl Parser<'_> {
             }
         }
         self.expect(SyntaxKind::RBrace);
-        m.complete(self, SyntaxKind::Block);
     }
 
     fn parse_stmt_let(&mut self) {
@@ -346,6 +380,8 @@ impl Parser<'_> {
         self.eat(SyntaxKind::Semicolon);
         m.complete(self, SyntaxKind::ExprStmt);
     }
+
+    // ==== Expression ====
 
     /// Parses an expression using Pratt parsing.
     ///
@@ -407,16 +443,64 @@ impl Parser<'_> {
 
         Some(lhs)
     }
+
+    // ==== Type ====
+
+    fn parse_type(&mut self) {
+        match self.current() {
+            SyntaxKind::I32 => {
+                let m = self.start();
+                self.bump();
+                m.complete(self, SyntaxKind::LiteralType);
+            }
+            _ => self.error(format!("expected <type>, found {}", self.current())),
+        }
+    }
+
+    // ==== Region parse ====
+
+    /// Parses one closed production (Function/Block) plus any trailing junk.
+    /// Everything stays inside the root, so the green tree remains lossless
+    /// even when the region was cut by an edit.
+    fn run_region(&mut self, kind: RegionKind) {
+        let m = self.start();
+        match kind {
+            RegionKind::Function => self.parse_item_func_inner(),
+            RegionKind::Block => self.block_inner(),
+        }
+        self.eat_trivia();
+        if !self.at(SyntaxKind::Eof) {
+            self.error_no_bump("trailing tokens after region".into());
+            let e = self.start();
+            while !self.at(SyntaxKind::Eof) {
+                self.bump();
+            }
+            e.complete(self, SyntaxKind::ErrorNode);
+        }
+        m.complete(self, kind.into());
+    }
 }
 
-/// Replays the recorded events through a `GreenNodeBuilder`, expanding
+pub(crate) fn parse_region(kind: RegionKind, text: &str, tokens: &[Token]) -> RegionParse {
+    let mut p = Parser {
+        text,
+        tokens,
+        pos: 0,
+        events: Vec::new(),
+        errors: Vec::new(),
+    };
+    p.run_region(kind);
+    RegionParse {
+        green: build_green(&p.events, text, tokens),
+        errors: p.errors,
+    }
+}
+
+/// Replays recorded events through a `GreenNodeBuilder`, expanding
 /// forward-parent chains so that nodes wrapped via `precede()` nest correctly.
-fn build_tree(
-    events: &[Event],
-    text: &str,
-    tokens: &[Token],
-    errors: Vec<ParseError>,
-) -> Parse {
+/// The outermost `start_node` becomes the green root, so this works for both
+/// file parses and region parses.
+fn build_green(events: &[Event], text: &str, tokens: &[Token]) -> rowan::GreenNode {
     let mut builder = GreenNodeBuilder::new();
     let mut token_idx: usize = 0;
     let mut forward_parents = vec![];
@@ -480,8 +564,13 @@ fn build_tree(
         }
     }
 
+    builder.finish()
+}
+
+/// Packages a green tree and the parser's errors into a full-file parse result.
+fn build_tree(events: &[Event], text: &str, tokens: &[Token], errors: Vec<ParseError>) -> Parse {
     Parse {
-        green: builder.finish(),
+        green: build_green(events, text, tokens),
         errors,
     }
 }

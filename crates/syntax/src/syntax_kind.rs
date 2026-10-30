@@ -12,6 +12,9 @@ pub enum SyntaxKind {
     KwFun,
     KwLet,
 
+    // type keywords
+    I32,
+
     // operator
     Plus,      // +
     Minus,     // -
@@ -20,9 +23,12 @@ pub enum SyntaxKind {
     Eq,        // =
     LParen,    // (
     RParen,    // )
-    LBrace,    // [
-    RBrace,    // ]
+    LBrace,    // {
+    RBrace,    // }
     Semicolon, // ;
+    Arrow,     // ->
+    Comma,     // ,
+    Colon,     // :
 
     // special
     Whitespace,
@@ -34,57 +40,86 @@ pub enum SyntaxKind {
     SourceFile,
     Function,
     ParamList,
+    Param,
     Block,
     LetStmt,
     ExprStmt,
     BinaryExpr,
     ParenExpr,
     Literal,
-    NameRef,    // ident in value
-    Name,       // ident in define
+    NameRef,     // ident in value
+    Name,        // ident in define
+    LiteralType, // builtin types such as `i32`, etc.
     ErrorNode,
 
     /// Placeholder for a node whose kind is backpatched on completion.
     Tombstone,
 }
 
-impl std::fmt::Display for SyntaxKind {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SyntaxKind::Ident => write!(f, "<identifier>"),
-            SyntaxKind::IntNumber => write!(f, "<number>"),
-            SyntaxKind::String => write!(f, "<string>"),
-            SyntaxKind::KwFun => write!(f, "`fun`"),
-            SyntaxKind::KwLet => write!(f, "`let`"),
-            SyntaxKind::Plus => write!(f, "`+`"),
-            SyntaxKind::Minus => write!(f, "`-`"),
-            SyntaxKind::Star => write!(f, "`*`"),
-            SyntaxKind::Slash => write!(f, "`/`"),
-            SyntaxKind::Eq => write!(f, "`=`"),
-            SyntaxKind::LParen => write!(f, "`(`"),
-            SyntaxKind::RParen => write!(f, "`)`"),
-            SyntaxKind::LBrace => write!(f, "`{{`"),
-            SyntaxKind::RBrace => write!(f, "`}}`"),
-            SyntaxKind::Semicolon => write!(f, "`;`"),
-            SyntaxKind::Whitespace => write!(f, "<whitespace>"),
-            SyntaxKind::Comment => write!(f, "<comment>"),
-            SyntaxKind::ErrorToken => write!(f, "<error token>"),
-            SyntaxKind::Eof => write!(f, "<eof>"),
-            SyntaxKind::SourceFile => write!(f, "<source file>"),
-            SyntaxKind::Function => write!(f, "<function>"),
-            SyntaxKind::ParamList => write!(f, "<parameter list>"),
-            SyntaxKind::Block => write!(f, "<block>"),
-            SyntaxKind::LetStmt => write!(f, "<let statement>"),
-            SyntaxKind::ExprStmt => write!(f, "<expression statement>"),
-            SyntaxKind::BinaryExpr => write!(f, "<binary expression>"),
-            SyntaxKind::ParenExpr => write!(f, "<parenthesized expression>"),
-            SyntaxKind::Literal => write!(f, "<literal>"),
-            SyntaxKind::NameRef => write!(f, "<name reference>"),
-            SyntaxKind::Name => write!(f, "<name>"),
-            SyntaxKind::ErrorNode => write!(f, "<error node>"),
-            SyntaxKind::Tombstone => write!(f, "<tombstone>"),
+macro_rules! kind_text {
+    ($($kind:ident => $text:literal),* $(,)?) => {
+        impl SyntaxKind {
+            pub const fn text(self) -> &'static str {
+                match self {
+                    $(SyntaxKind::$kind => $text,)*
+                }
+            }
         }
-    }
+
+        impl std::fmt::Display for SyntaxKind {
+            fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.text())
+            }
+        }
+    };
+}
+
+kind_text! {
+    // --- tokens ---
+    Ident      => "<identifier>",
+    IntNumber  => "<number>",
+    String     => "<string>",
+
+    KwFun      => "`fun`",
+    KwLet      => "`let`",
+
+    I32        => "`i32`",
+
+    Plus       => "`+`",
+    Minus      => "`-`",
+    Star       => "`*`",
+    Slash      => "`/`",
+    Eq         => "`=`",
+    LParen     => "`(`",
+    RParen     => "`)`",
+    LBrace     => "`{`",
+    RBrace     => "`}`",
+    Semicolon  => "`;`",
+    Arrow      => "`->`",
+    Comma      => "`,`",
+    Colon      => "`:`",
+
+    Whitespace => "<whitespace>",
+    Comment    => "<comment>",
+    ErrorToken => "<error token>",
+    Eof        => "<eof>",
+
+    // --- nodes ---
+    SourceFile  => "<source file>",
+    Function    => "<function>",
+    ParamList   => "<parameter list>",
+    Param       => "<parameter>",
+    Block       => "<block>",
+    LetStmt     => "<let statement>",
+    ExprStmt    => "<expression statement>",
+    BinaryExpr  => "<binary expression>",
+    ParenExpr   => "<parenthesized expression>",
+    Literal     => "<literal>",
+    NameRef     => "<name reference>",
+    Name        => "<name>",
+    LiteralType => "<builtin-type>",
+    ErrorNode   => "<error node>",
+    Tombstone   => "<tombstone>",
 }
 
 impl SyntaxKind {

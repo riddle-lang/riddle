@@ -1,18 +1,38 @@
 use crate::diagnosis::print_diagnosis;
+use anyhow::anyhow;
+use riddle_ast::AstNode;
+use riddle_ast::nodes::NodeSourceFile;
 use riddle_syntax::parse;
 use std::fs::read;
 use std::path::PathBuf;
+use utils::CrateType;
 
-pub fn compile(inputs: Vec<PathBuf>) -> anyhow::Result<()> {
-    let sources = inputs
-        .iter()
-        .map(|input| Ok::<_, anyhow::Error>(String::from_utf8(read(input)?)?))
-        .collect::<anyhow::Result<Vec<String>>>()?;
+#[derive(Debug)]
+pub struct BuildOption {
+    pub crate_name: String,
+    pub crate_type: CrateType,
+    pub input: Vec<PathBuf>,
+}
 
-    for (input, source) in inputs.iter().zip(&sources) {
-        let parse = parse(source);
-        print_diagnosis(input, source, &parse);
+pub fn compile(option: BuildOption) -> anyhow::Result<()> {
+    // let mut nodes = vec![];
+
+    for i in option.input {
+        read_source(&i)?
     }
 
+    Ok(())
+}
+
+pub fn read_source(path: &PathBuf) -> anyhow::Result<()> {
+    let source = String::from_utf8(read(path)?)?;
+    let parse = parse(source.as_str());
+    if !parse.ok() {
+        print_diagnosis(path, source.as_str(), &parse);
+        return Err(anyhow!("Failed to parse source"));
+    }
+    let ast_node = NodeSourceFile::cast(parse.syntax_node());
+
+    println!("{}", ast_node.unwrap().syntax());
     Ok(())
 }

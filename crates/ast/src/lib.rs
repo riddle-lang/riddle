@@ -1,5 +1,5 @@
-use riddle_syntax::{SyntaxKind, SyntaxNode};
 use crate::nodes::NodeFunc;
+use riddle_syntax::{SyntaxKind, SyntaxNode};
 
 pub mod nodes;
 

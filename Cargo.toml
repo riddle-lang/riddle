@@ -11,6 +11,10 @@ anyhow = "1"
 annotate-snippets = "0.12.16"
 clap = { version = "4", features = ["derive"] }
 rowan = "0.17.0"
+
+# project
+clue = { path = "crates/clue" }
 riddle-syntax = { path = "crates/syntax" }
 riddlec = { path = "crates/riddlec" }
 riddle-ast = { path = "crates/ast" }
+utils = { path = "crates/utils" }
