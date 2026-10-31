@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 rowan.workspace = true
+
+[dev-dependencies]
+rowan.workspace = true

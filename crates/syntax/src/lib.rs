@@ -120,12 +120,56 @@ impl Parse {
         if !new_text.chars().all(char::is_whitespace) {
             return None;
         }
-        let new_root = token.replace_with(rowan::GreenToken::new(token.kind().to_raw(), &new_text));
+
+        // Removing the last bit of whitespace or punctuation between two tokens
+        // can merge them into one (`fun` + `main` -> `funmain`), which changes
+        // token boundaries and therefore needs a real re-lex. Only keep the
+        // fast path when the replacement still separates its neighbors.
+        if new_text.is_empty() && Self::separates_neighbours(&token) {
+            return None;
+        }
+
+        // Whitespace that shrank to nothing must be removed, not kept as a
+        // zero-length token: a fresh lex of the new text emits no such token,
+        // so leaving one behind would make the incremental tree differ from a
+        // full parse.
+        let new_root = if new_text.is_empty() {
+            let parent = token.parent()?;
+            let idx = token.index();
+            let pruned = parent.green().remove_child(idx);
+            parent.replace_with(pruned)
+        } else {
+            token.replace_with(rowan::GreenToken::new(token.kind().to_raw(), &new_text))
+        };
 
         Some(Parse {
             green: new_root,
             errors: self.errors.clone(),
         })
+    }
+
+    /// True when the token sits between two neighbors that would lex as a
+    /// single token if the token's text were deleted.
+    fn separates_neighbours(token: &SyntaxToken) -> bool {
+        let attach = |kind: SyntaxKind| {
+            matches!(
+                kind,
+                SyntaxKind::Ident
+                    | SyntaxKind::IntNumber
+                    | SyntaxKind::KwFun
+                    | SyntaxKind::KwLet
+                    | SyntaxKind::I32
+            )
+        };
+        let prev = token.prev_token().filter(|t| !t.kind().is_trivia());
+        let next = token.next_token().filter(|t| !t.kind().is_trivia());
+        match (prev, next) {
+            (Some(p), Some(n)) => {
+                (attach(p.kind()) && attach(n.kind()))
+                    || (p.kind() == SyntaxKind::Minus && n.kind() == SyntaxKind::Arrow)
+            }
+            _ => false,
+        }
     }
 
     /// Try to find a safe ancestor node
@@ -188,8 +232,6 @@ impl Parse {
         let target = Self::safe_ancestor(hit);
 
         let new_text = splice_str(old_text, edit);
-        let new_t = shift_covered(target.text_range(), edit);
-        let region = &new_text[byte_range(new_t)];
 
         let kind = match target.kind() {
             SyntaxKind::SourceFile => return parse(&new_text),
@@ -197,6 +239,20 @@ impl Parse {
             SyntaxKind::Block => RegionKind::Block,
             _ => return parse(&new_text),
         };
+
+        // A region may only be reparsed in isolation when the edit stays inside
+        // it. An edit touching a boundary can create siblings — a new `fun`
+        // before the node, or a `}` that closes the block early — which a
+        // single-region parse cannot see and would misfile as trailing junk.
+        let tr = target.text_range();
+        let touches_boundary = edit.delete.start <= usize::from(tr.start())
+            || edit.delete.end >= usize::from(tr.end());
+        if touches_boundary {
+            return parse(&new_text);
+        }
+
+        let new_t = shift_covered(tr, edit);
+        let region = &new_text[byte_range(new_t)];
 
         let region_parse = region_parse(kind, region);
         let new_root = target.replace_with(region_parse.green.clone());

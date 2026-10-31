@@ -11,6 +11,7 @@ use utils::CrateType;
 pub struct BuildOption {
     pub crate_name: String,
     pub crate_type: CrateType,
+    /// Files that require incremental compilation
     pub input: Vec<PathBuf>,
 }
 
@@ -18,13 +19,13 @@ pub fn compile(option: BuildOption) -> anyhow::Result<()> {
     // let mut nodes = vec![];
 
     for i in option.input {
-        read_source(&i)?
+        let node = read_source(&i)?;
     }
 
     Ok(())
 }
 
-pub fn read_source(path: &PathBuf) -> anyhow::Result<()> {
+pub fn read_source(path: &PathBuf) -> anyhow::Result<NodeSourceFile> {
     let source = String::from_utf8(read(path)?)?;
     let parse = parse(source.as_str());
     if !parse.ok() {
@@ -33,6 +34,5 @@ pub fn read_source(path: &PathBuf) -> anyhow::Result<()> {
     }
     let ast_node = NodeSourceFile::cast(parse.syntax_node());
 
-    println!("{}", ast_node.unwrap().syntax());
-    Ok(())
+    ast_node.ok_or_else(|| anyhow!("Failed to parse source"))
 }

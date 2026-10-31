@@ -14,4 +14,6 @@ pub trait AstNode: Sized + 'static {
     fn children<N: AstNode>(&self) -> impl Iterator<Item = N> + '_ {
         self.syntax().children().filter_map(N::cast)
     }
+
+    fn display(&self);
 }

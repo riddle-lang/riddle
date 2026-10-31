@@ -1,6 +1,5 @@
 use crate::AstNode;
 use riddle_syntax::{SyntaxKind, SyntaxNode};
-use std::path::Iter;
 
 macro_rules! ast_node {
     ($name:ident, $kind:ident) => {
@@ -13,8 +12,15 @@ macro_rules! ast_node {
             fn cast(node: SyntaxNode) -> Option<Self> {
                 (node.kind() == SyntaxKind::$kind).then_some(Self { syntax: node })
             }
+
             fn syntax(&self) -> &SyntaxNode {
                 &self.syntax
+            }
+
+            fn display(&self) {
+                for node in self.syntax().descendants() {
+                    println!("{}{:?}", "  ".repeat(node.ancestors().count() - 1), node);
+                }
             }
         }
     };
@@ -52,6 +58,12 @@ impl AstNode for NodeItem {
     fn syntax(&self) -> &SyntaxNode {
         match self {
             NodeItem::Function(f) => f.syntax(),
+        }
+    }
+
+    fn display(&self) {
+        match self {
+            NodeItem::Function(f) => f.display(),
         }
     }
 }
