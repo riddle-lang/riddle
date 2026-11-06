@@ -2,6 +2,7 @@ pub mod compile;
 pub mod diagnosis;
 
 use crate::compile::{BuildOption, compile};
+use crate::diagnosis::{DiagnosisKind, print_text_error};
 use clap::Parser;
 use std::path::PathBuf;
 use utils::CrateType::Bin;
@@ -13,7 +14,7 @@ struct Args {
     inputs: Vec<PathBuf>,
 }
 
-fn main() -> anyhow::Result<()> {
+fn run() -> anyhow::Result<()> {
     let args = Args::parse();
 
     compile(BuildOption {
@@ -23,4 +24,11 @@ fn main() -> anyhow::Result<()> {
     })?;
 
     Ok(())
+}
+
+fn main() {
+    let r = run();
+    if r.is_err() {
+        print_text_error(r.err().unwrap().to_string().as_str(), DiagnosisKind::Error);
+    }
 }

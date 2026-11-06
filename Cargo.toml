@@ -8,12 +8,17 @@ edition = "2024"
 
 [workspace.dependencies]
 anyhow = "1"
+anstream = "1"
 annotate-snippets = "0.12.16"
 clap = { version = "4", features = ["derive"] }
+la-arena = "0.3.1"
 rowan = "0.17.0"
+salsa = "0.28"
+rustc-hash = "2"
 
 # project
 clue = { path = "crates/clue" }
+riddle-db =  { path = "crates/db" }
 riddle-syntax = { path = "crates/syntax" }
 riddlec = { path = "crates/riddlec" }
 riddle-ast = { path = "crates/ast" }

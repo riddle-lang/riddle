@@ -1,0 +1,9 @@
+[package]
+name = "riddle-db"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+la-arena.workspace = true
+rowan.workspace = true
+salsa.workspace = true

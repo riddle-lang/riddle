@@ -391,6 +391,7 @@ impl Parser<'_> {
     /// caller to handle, which is how precedence and associativity are
     /// expressed. Top-level callers pass `0` to accept any operator.
     fn parse_expr(&mut self, min_bp: u8) -> Option<CompletedMarker> {
+        use SyntaxKind::*;
         let _rdg = RiddleDepthGuard::enter();
         if riddle_call_depth() > MAX_NESTING_DEPTH * 12 {
             self.bail_out_nesting();
@@ -400,23 +401,27 @@ impl Parser<'_> {
         self.eat_trivia();
         // prefix and atom
         let mut lhs = match self.current() {
-            SyntaxKind::IntNumber | SyntaxKind::String => {
+            IntNumber | String => {
                 let m = self.start();
                 self.bump();
-                m.complete(self, SyntaxKind::Literal)
+                m.complete(self, Literal)
             }
-            SyntaxKind::Ident => {
+            Ident => {
                 let m = self.start();
                 self.bump();
-                m.complete(self, SyntaxKind::NameRef)
+                m.complete(self, NameRef)
             }
             // group expr
-            SyntaxKind::LParen => {
+            LParen => {
                 let m = self.start();
                 self.bump();
                 self.parse_expr(0);
-                self.expect(SyntaxKind::RParen);
-                m.complete(self, SyntaxKind::ParenExpr)
+                self.expect(RParen);
+                m.complete(self, ParenExpr)
+            }
+            Semicolon | RBrace | RParen | Eof => {
+                self.error_no_bump(format!("expected expression, found {}", self.current()));
+                return None;
             }
             _ => {
                 self.error("expected expression".into());
@@ -428,8 +433,8 @@ impl Parser<'_> {
         loop {
             self.eat_trivia();
             let (l_bp, r_bp) = match self.current() {
-                SyntaxKind::Plus | SyntaxKind::Minus => (1, 2),
-                SyntaxKind::Star | SyntaxKind::Slash => (3, 4),
+                Plus | Minus => (1, 2),
+                Star | Slash => (3, 4),
                 _ => break,
             };
             if l_bp < min_bp {
@@ -438,7 +443,7 @@ impl Parser<'_> {
             let m = lhs.precede(self);
             self.bump(); // operator
             self.parse_expr(r_bp);
-            lhs = m.complete(self, SyntaxKind::BinaryExpr);
+            lhs = m.complete(self, BinaryExpr);
         }
 
         Some(lhs)

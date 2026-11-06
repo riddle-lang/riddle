@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+anstream.workspace = true
 annotate-snippets.workspace = true
 clap.workspace = true
 
