@@ -1,0 +1,8 @@
+[package]
+name = "riddle-hir-def"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+riddle-db.workspace = true
+salsa.workspace = true

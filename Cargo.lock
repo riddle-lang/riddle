@@ -413,9 +413,22 @@ name = "riddle-db"
 version = "0.1.0"
 dependencies = [
  "la-arena",
+ "riddle-syntax",
  "rowan",
  "salsa",
 ]
+
+[[package]]
+name = "riddle-hir-def"
+version = "0.1.0"
+dependencies = [
+ "riddle-db",
+ "salsa",
+]
+
+[[package]]
+name = "riddle-lsp"
+version = "0.1.0"
 
 [[package]]
 name = "riddle-syntax"

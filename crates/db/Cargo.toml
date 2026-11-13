@@ -7,3 +7,4 @@ edition.workspace = true
 la-arena.workspace = true
 rowan.workspace = true
 salsa.workspace = true
+riddle-syntax.workspace = true

@@ -18,8 +18,10 @@ rustc-hash = "2"
 
 # project
 clue = { path = "crates/clue" }
-riddle-db =  { path = "crates/db" }
+riddle-db = { path = "crates/db" }
 riddle-syntax = { path = "crates/syntax" }
 riddlec = { path = "crates/riddlec" }
 riddle-ast = { path = "crates/ast" }
+riddle-lsp = { path = "crates/riddle-lsp" }
+riddle-hir-def = { path = "crates/hir-def" }
 utils = { path = "crates/utils" }

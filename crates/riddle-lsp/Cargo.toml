@@ -1,0 +1,6 @@
+[package]
+name = "riddle-lsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
