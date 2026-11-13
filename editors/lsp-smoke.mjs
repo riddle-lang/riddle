@@ -1599,6 +1599,42 @@ try {
     const items = Array.isArray(responses[0].result) ? responses[0].result : responses[0].result?.items;
     assert(items?.some((item) => item.label === 'count'), 'concurrent completion lost the member');
   }
+  const cancelledRequests = [];
+  const concurrentPosition = { line: 1, character: concurrentSource.split('\n')[1].indexOf('value.c') + 7 };
+  for (let version = 10; version < 26; version++) {
+    const text = concurrentSource + (version % 2 ? 'fun broken() { let pending = ; }' : 'struct Broken {');
+    send({
+      jsonrpc: '2.0', method: 'textDocument/didChange',
+      params: { textDocument: { uri: concurrentUri, version }, contentChanges: [{ text }] },
+    });
+    for (const [index, [method, params]] of [
+      ['textDocument/completion', { textDocument: { uri: concurrentUri }, position: concurrentPosition }],
+      ['textDocument/semanticTokens/full', { textDocument: { uri: concurrentUri } }],
+      ['textDocument/diagnostic', { textDocument: { uri: concurrentUri } }],
+      ['workspace/diagnostic', { previousResultIds: [] }],
+    ].entries()) {
+      const id = 1_000 + version * 4 + index;
+      send({ jsonrpc: '2.0', id, method, params });
+      cancelledRequests.push(read((message) => message.id === id, 20_000));
+      send({ jsonrpc: '2.0', method: '$/cancelRequest', params: { id } });
+    }
+  }
+  for (const response of await Promise.all(cancelledRequests)) {
+    assert(response.error === undefined || response.error.code === -32800, JSON.stringify(response));
+  }
+  send({
+    jsonrpc: '2.0', method: 'textDocument/didChange',
+    params: { textDocument: { uri: concurrentUri, version: 26 }, contentChanges: [{ text: concurrentSource }] },
+  });
+  send({
+    jsonrpc: '2.0', id: 2_000, method: 'textDocument/completion',
+    params: { textDocument: { uri: concurrentUri }, position: concurrentPosition },
+  });
+  const afterCancellation = await read((message) => message.id === 2_000, 20_000);
+  assert.equal(afterCancellation.error, undefined, JSON.stringify(afterCancellation));
+  const recoveredItems = Array.isArray(afterCancellation.result)
+    ? afterCancellation.result : afterCancellation.result?.items;
+  assert(recoveredItems?.some((item) => item.label === 'count'), 'completion did not recover after cancellations and syntax errors');
   send({ jsonrpc: '2.0', method: 'textDocument/didClose', params: { textDocument: { uri: concurrentUri } } });
   const concurrentMs = Date.now() - concurrentStarted;
 
@@ -1608,7 +1644,7 @@ try {
   assert.equal(shutdown.result, null);
   send({ jsonrpc: '2.0', method: 'exit' });
   console.log(
-    `riddle-lsp stdio handshake passed (first member ${memberCompletionMs.toFixed(1)} ms, steady member ${steadyCompletionMs.toFixed(1)} ms, general ${generalCompletionMs.toFixed(1)} ms, bare buffer ${bareCompletionMs} ms / ${bareItems.length} items, concurrent requests ${concurrentMs} ms)`,
+    `riddle-lsp stdio handshake passed (first member ${memberCompletionMs.toFixed(1)} ms, steady member ${steadyCompletionMs.toFixed(1)} ms, general ${generalCompletionMs.toFixed(1)} ms, bare buffer ${bareCompletionMs} ms / ${bareItems.length} items, concurrent requests and ${cancelledRequests.length} cancellations ${concurrentMs} ms)`,
   );
 } finally {
   server.stdin.end();

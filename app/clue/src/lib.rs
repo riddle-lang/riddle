@@ -730,7 +730,7 @@ impl ProjectSession {
     ) -> anyhow::Result<project::LoadedPackage> {
         let normalized_overlays = normalized_overlays(overlays);
         let tracing = phase_timing_enabled();
-        let topology_changed = if let Some(cached) = &self.cached {
+        if let Some(cached) = &self.cached {
             let relevant_overlays =
                 relevant_overlays(&normalized_overlays, &cached.package.watched_files);
             if relevant_overlays == cached.overlays
@@ -741,22 +741,17 @@ impl ProjectSession {
                 }
                 return Ok(cached.package.clone());
             }
-            relevant_overlays.keys().ne(cached.overlays.keys())
-        } else {
-            false
-        };
+        }
 
         if tracing {
             eprintln!(
-                "[proj] load: reloading (topology_changed={topology_changed}), revision {} -> {}",
+                "[proj] load: reloading, revision {} -> {}",
                 self.revision,
                 self.revision.wrapping_add(1)
             );
         }
         let package = project::load_with_overlays(path, overlays)?;
-        if topology_changed {
-            self.checker = riddlec::pipeline::CheckSession::default();
-        }
+        // The checker validates declarations and bodies itself; opening a buffer preserves it.
         self.revision = self.revision.wrapping_add(1).max(1);
         self.expanded = None;
         self.analysis = None;
@@ -774,8 +769,11 @@ impl ProjectSession {
         depth: ProjectAnalysisDepth,
     ) -> Option<ProjectAnalysis> {
         self.analysis.as_ref().and_then(|cached| {
-            (cached.revision == self.revision && cached.options == options && cached.depth >= depth)
-                .then(|| cached.analysis.clone())
+            (cached.revision == self.revision
+                && cached.options == options
+                && cached.depth >= depth
+                && (cached.depth == depth || cached.analysis.result.parse_errors.is_empty()))
+            .then(|| cached.analysis.clone())
         })
     }
 
@@ -792,6 +790,7 @@ impl ProjectSession {
                 cached.fingerprint == fingerprint
                     && cached.options == options
                     && cached.depth >= depth
+                    && (cached.depth == depth || cached.analysis.result.parse_errors.is_empty())
             })
             .map(|cached| cached.analysis.clone())
     }

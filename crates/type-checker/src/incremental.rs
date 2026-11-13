@@ -138,7 +138,9 @@ impl IncrementalTypeChecker {
             body_fingerprint,
             None,
             type_context_fingerprint_with_ranges(&hir.item_tree, hir.pointer_width_bits),
+            &|| false,
         )
+        .expect("non-cancellable type check")
     }
 
     pub fn check_with_syntax(
@@ -146,6 +148,19 @@ impl IncrementalTypeChecker {
         hir: &HirFile,
         syntax: &SyntaxNode,
     ) -> IncrementalTypeCheckResult {
+        self.check_with_syntax_cancellable(hir, syntax, &|| false)
+            .expect("non-cancellable type check")
+    }
+
+    pub fn check_with_syntax_cancellable(
+        &mut self,
+        hir: &HirFile,
+        syntax: &SyntaxNode,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<IncrementalTypeCheckResult> {
+        if cancelled() {
+            return None;
+        }
         let source = syntax.text().to_string();
         let edit = self
             .last_source
@@ -165,10 +180,11 @@ impl IncrementalTypeChecker {
             |body| syntax_body_fingerprint(body, syntax),
             edit,
             context_hash,
-        );
+            cancelled,
+        )?;
         self.last_source = Some(source);
         self.last_context_hash = Some(context_hash);
-        result
+        Some(result)
     }
 
     fn check_inner(
@@ -177,10 +193,13 @@ impl IncrementalTypeChecker {
         body_fingerprint: impl Fn(&Body) -> u64,
         edit: Option<TextEdit>,
         type_context_hash: u64,
-    ) -> IncrementalTypeCheckResult {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<IncrementalTypeCheckResult> {
         let mut checker = TypeChecker::new(hir);
         let mut stats = IncrementalStats::default();
         let mut live_functions = HashSet::new();
+        let mut checked_bodies = Vec::new();
+        let mut reused_functions = Vec::new();
 
         let cached_globals = self
             .globals
@@ -214,11 +233,11 @@ impl IncrementalTypeChecker {
         checker.build_trait_env();
         checker.validate_copy_impls();
         stats.rebuilt_globals = cached_globals.is_none();
-        self.globals = Some(CachedGlobals {
+        let globals = CachedGlobals {
             type_context_hash,
             value_diagnostics,
             impl_diagnostics,
-        });
+        };
 
         // Constants are module-level inputs to every body and are not cached
         // as function bodies. Recheck them on each incremental pass so an
@@ -240,6 +259,9 @@ impl IncrementalTypeChecker {
         }
 
         for (fid, function) in hir.item_tree.functions.iter() {
+            if cancelled() {
+                return None;
+            }
             let Some(body_id) = hir.function_bodies.get(&fid).copied() else {
                 continue;
             };
@@ -253,6 +275,7 @@ impl IncrementalTypeChecker {
             }) && replay_cached_body(&mut checker, body_id, cached, edit)
             {
                 stats.reused_bodies += 1;
+                reused_functions.push(fid);
                 continue;
             }
 
@@ -300,9 +323,8 @@ impl IncrementalTypeChecker {
                 &checker.impl_generic_names(fid),
                 &checker.impl_const_generic_names(fid),
             );
-            self.cache_checked_body(
+            let cached = Self::checked_body(
                 &checker,
-                fid,
                 body_id,
                 (
                     type_context_hash,
@@ -312,26 +334,43 @@ impl IncrementalTypeChecker {
                     &opaque_hidden_before,
                 ),
             );
+            checked_bodies.push((fid, cached));
         }
 
+        if cancelled() {
+            return None;
+        }
+        checker.check_generic_recursion();
+        if cancelled() {
+            return None;
+        }
+        // Commit only a complete pass, keeping cancelled edits out of the cache.
+        if let Some(edit) = edit {
+            for fid in reused_functions {
+                let cached = self.bodies.get_mut(&fid).unwrap();
+                cached.diagnostics = shift_diagnostics(&cached.diagnostics, edit)
+                    .expect("replayed diagnostics can be shifted");
+                cached.generic_edges = shift_generic_edges(&cached.generic_edges, edit)
+                    .expect("replayed generic edges can be shifted");
+            }
+        }
+        self.bodies.extend(checked_bodies);
         self.bodies
             .retain(|function, _| live_functions.contains(function));
-        checker.check_generic_recursion();
+        self.globals = Some(globals);
         self.last_stats = stats;
 
-        IncrementalTypeCheckResult {
+        Some(IncrementalTypeCheckResult {
             result: checker.result,
             stats,
-        }
+        })
     }
 
-    fn cache_checked_body(
-        &mut self,
+    fn checked_body(
         checker: &TypeChecker<'_>,
-        fid: FunctionId,
         body_id: BodyId,
         metadata: (u64, u64, usize, usize, &HashSet<OpaqueCallableId>),
-    ) {
+    ) -> CachedBody {
         let (
             type_context_hash,
             body_hash,
@@ -363,29 +402,26 @@ impl IncrementalTypeChecker {
             .filter(|(id, _)| !opaque_hidden_before.contains(id))
             .map(|(id, ty)| (*id, ty.clone()))
             .collect();
-        self.bodies.insert(
-            fid,
-            CachedBody {
-                type_context_hash,
-                body_hash,
-                diagnostics,
-                expr_types,
-                expr_coercions,
-                generic_calls,
-                trait_method_calls,
-                callable_impl_calls,
-                operator_calls,
-                for_loops,
-                lambda_infos,
-                pattern_types,
-                pattern_binding_types,
-                pattern_binding_modes,
-                value_uses,
-                opaque_hidden_types,
-                method_signatures,
-                generic_edges,
-            },
-        );
+        CachedBody {
+            type_context_hash,
+            body_hash,
+            diagnostics,
+            expr_types,
+            expr_coercions,
+            generic_calls,
+            trait_method_calls,
+            callable_impl_calls,
+            operator_calls,
+            for_loops,
+            lambda_infos,
+            pattern_types,
+            pattern_binding_types,
+            pattern_binding_modes,
+            value_uses,
+            opaque_hidden_types,
+            method_signatures,
+            generic_edges,
+        }
     }
 }
 

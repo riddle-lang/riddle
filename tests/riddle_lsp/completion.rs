@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn completion_survives_syntax_errors_elsewhere_in_the_buffer() {
+    for (tail, expected) in [
+        ("let local = Value { field: 1 }; loc }", "local"),
+        ("let local = Value { field: 1 }; local.fi }", "field"),
+        ("let local = Value { field: 1 }; local.fi", "field"),
+    ] {
+        let source = format!(
+            "struct Value {{ field: i32 }}\nfun unfinished() {{ let pending = ; }}\nfun main() {{ {tail}"
+        );
+        let cursor = source
+            .rfind(if expected == "local" { "loc" } else { "fi" })
+            .unwrap()
+            + if expected == "local" { 3 } else { 2 };
+        let items = completion_items_for_source(
+            &source,
+            position(&source, cursor),
+            CompileOptions {
+                use_std: false,
+                ..Default::default()
+            },
+        );
+        assert!(
+            items.iter().any(|item| item.label == expected),
+            "missing {expected} in {source:?}: {items:#?}"
+        );
+    }
+}
+
+#[test]
+fn completion_survives_syntax_errors_in_another_project_module() {
+    let root = temp_root("project-completion-syntax-errors");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Clue.toml"), "[package]\nname = \"app\"\n").unwrap();
+    fs::write(
+        root.join("src/util.rid"),
+        "pub struct Value { pub field: i32 }\npub fun value() {}\nfun unfinished() { let pending = 1; pending.\n if true {} }\n",
+    )
+    .unwrap();
+    let main = root.join("src/main.rid");
+    let uri = lsp_types::Url::from_file_path(&main).unwrap();
+    let sessions = AnalysisSessions::default();
+    for (expression, expected) in [
+        ("util::va", "value"),
+        ("let value = util::Value { field: 1 }; value.fi", "field"),
+    ] {
+        let source = format!("mod util;\nfun main() {{ {expression} }}\n");
+        fs::write(&main, &source).unwrap();
+        let docs = HashMap::from([(uri.clone(), Document::new(&source, Some(1)))]);
+        let cursor = source.rfind(" }").unwrap();
+        let items = completion_items_for_document(
+            &uri,
+            &docs,
+            position(&source, cursor),
+            CompileOptions {
+                use_std: false,
+                ..Default::default()
+            },
+            &sessions,
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            items.iter().any(|item| item.label == expected),
+            "missing {expected}: {items:#?}"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn completion_filters_keywords_globals_and_locals_by_prefix() {
     let source = "struct Widget {}\nfun helper() {}\nfun main(value: i32) { let local = 1; loc }";
     let local_position = position(source, source.rfind("loc").unwrap() + 3);

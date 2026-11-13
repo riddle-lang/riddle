@@ -250,6 +250,14 @@ struct CachedSemanticTokens {
 #[derive(Default)]
 pub struct RequestRevisions(Mutex<HashMap<lsp_types::Url, u64>>);
 
+async fn run_cancellable_analysis<T: Send + 'static>(
+    analyze: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    // Dropping a request must also cancel its detached blocking analysis.
+    let (request, _lifetime) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || analyze(&|| request.is_closed())).await
+}
+
 impl RequestRevisions {
     /// Starts a new request revision for a document.
     ///
@@ -755,14 +763,14 @@ impl LanguageServer for Backend {
         let revision = self.analysis_revisions.current(&uri);
         let target = uri.clone();
         let cancelled_uri = uri.clone();
-        let collected = tokio::task::spawn_blocking(move || {
+        let collected = run_cancellable_analysis(move |request_cancelled| {
             // Cancelling a pull has to stop the CPU, not just the response: the
             // session lock is held for the whole workspace analysis, so a
             // superseded pull would otherwise block every other request.
-            let cancelled = || !revisions.is_current(&cancelled_uri, revision);
-            let mut sessions = diagnostic_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&cancelled_uri, revision);
+            let mut sessions =
+                AnalysisSessions::lock_cancellable(&diagnostic_sessions, &cancelled)?;
             collect_workspace_diagnostics_cancellable(&docs, options, &mut sessions, cancelled)
         })
         .await;
@@ -803,12 +811,14 @@ impl LanguageServer for Backend {
         let docs = self.docs.lock().unwrap().clone();
         let options = self.compile_options;
         let diagnostic_sessions = Arc::clone(&self.diagnostic_sessions);
-        let collected = tokio::task::spawn_blocking(move || {
+        let revisions = Arc::clone(&self.diagnostic_revision);
+        let revision = revisions.load(Ordering::SeqCst);
+        let collected = run_cancellable_analysis(move |request_cancelled| {
             let _phase = Phase::start("workspace_diagnostic");
-            let mut sessions = diagnostic_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            collect_workspace_diagnostics_cancellable(&docs, options, &mut sessions, || false)
+            let cancelled = || request_cancelled() || revisions.load(Ordering::SeqCst) != revision;
+            let mut sessions =
+                AnalysisSessions::lock_cancellable(&diagnostic_sessions, &cancelled)?;
+            collect_workspace_diagnostics_cancellable(&docs, options, &mut sessions, cancelled)
         })
         .await
         .map_err(|_| tower_lsp::jsonrpc::Error::internal_error())?;
@@ -854,8 +864,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             document_symbols_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -899,7 +910,7 @@ impl LanguageServer for Backend {
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
         let query = params.query;
-        let result = tokio::task::spawn_blocking(move || {
+        let result = run_cancellable_analysis(move |request_cancelled| {
             let mut symbols = Vec::new();
             for project in projects {
                 if let Some(index) = workspace.snapshot(&project) {
@@ -915,7 +926,7 @@ impl LanguageServer for Backend {
                     continue;
                 }
                 let revision = revisions.current(&uri);
-                let cancelled = || !revisions.is_current(&uri, revision);
+                let cancelled = || request_cancelled() || !revisions.is_current(&uri, revision);
                 if let Some(found) = workspace_symbols_for_document_cancellable(
                     &uri, &docs, &query, options, &sessions, &cancelled,
                 )? {
@@ -977,10 +988,13 @@ impl LanguageServer for Backend {
         let cached_tokens = Arc::clone(&self.semantic_tokens);
         let analysis_revisions = Arc::clone(&self.analysis_revisions);
         let analysis_uri = uri.clone();
-        let analyzed = tokio::task::spawn_blocking(move || {
-            let cancelled = || !analysis_revisions.is_current(&analysis_uri, analysis_revision);
+        let analyzed = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled = || {
+                request_cancelled()
+                    || !analysis_revisions.is_current(&analysis_uri, analysis_revision)
+            };
             // Cache validation can wait for completion's project lock and read disk.
-            let project_revision = sessions.current_revision(&analysis_uri, &docs);
+            let project_revision = sessions.current_revision(&analysis_uri, &docs, &cancelled);
             if cancelled() {
                 return Ok(None);
             }
@@ -1061,8 +1075,11 @@ impl LanguageServer for Backend {
         let analysis_revisions = Arc::clone(&self.analysis_revisions);
         let analysis_uri = uri.clone();
         let range = params.range;
-        let analyzed = tokio::task::spawn_blocking(move || {
-            let cancelled = || !analysis_revisions.is_current(&analysis_uri, analysis_revision);
+        let analyzed = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled = || {
+                request_cancelled()
+                    || !analysis_revisions.is_current(&analysis_uri, analysis_revision)
+            };
             semantic_tokens_for_document_range_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1128,8 +1145,11 @@ impl LanguageServer for Backend {
         let sessions = Arc::clone(&self.sessions);
         let analysis_revisions = Arc::clone(&self.analysis_revisions);
         let analysis_uri = uri.clone();
-        let analyzed = tokio::task::spawn_blocking(move || {
-            let cancelled = || !analysis_revisions.is_current(&analysis_uri, analysis_revision);
+        let analyzed = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled = || {
+                request_cancelled()
+                    || !analysis_revisions.is_current(&analysis_uri, analysis_revision)
+            };
             inlay_hints_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1194,7 +1214,7 @@ impl LanguageServer for Backend {
         let completion_revisions = Arc::clone(&self.completion_revisions);
         let current_analysis_revisions = Arc::clone(&self.analysis_revisions);
         let completion_uri = uri.clone();
-        let analysis = tokio::task::spawn_blocking(move || {
+        let analysis = run_cancellable_analysis(move |request_cancelled| {
             completion_items_for_document(
                 &completion_uri,
                 &docs,
@@ -1202,7 +1222,8 @@ impl LanguageServer for Backend {
                 compile_options,
                 &sessions,
                 || {
-                    !completion_revisions.is_current(&completion_uri, request_revision)
+                    request_cancelled()
+                        || !completion_revisions.is_current(&completion_uri, request_revision)
                         || !current_analysis_revisions
                             .is_current(&completion_uri, analysis_revision)
                 },
@@ -1253,8 +1274,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             hover_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1291,8 +1313,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             signature_help_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1335,8 +1358,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             document_highlights_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1386,8 +1410,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             definition_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1427,8 +1452,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             type_definition_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1472,8 +1498,9 @@ impl LanguageServer for Backend {
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
         let workspace = Arc::clone(&self.workspace);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             hierarchy_prepare_call(
                 &analysis_uri,
                 &docs,
@@ -1525,8 +1552,9 @@ impl LanguageServer for Backend {
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
         let workspace = Arc::clone(&self.workspace);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             hierarchy_prepare_type(
                 &analysis_uri,
                 &docs,
@@ -1577,8 +1605,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             implementation_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1622,8 +1651,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             references_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1664,8 +1694,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             prepare_rename_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1711,8 +1742,9 @@ impl LanguageServer for Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             rename_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -1987,8 +2019,9 @@ impl Backend {
         let options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
         let revisions = Arc::clone(&self.analysis_revisions);
-        let result = tokio::task::spawn_blocking(move || {
-            let cancelled = || !revisions.is_current(&analysis_uri, revision);
+        let result = run_cancellable_analysis(move |request_cancelled| {
+            let cancelled =
+                || request_cancelled() || !revisions.is_current(&analysis_uri, revision);
             analysis_fixes_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -2193,19 +2226,19 @@ impl Backend {
             let analysis_revision = Arc::clone(&diagnostic_revision);
             let published = tokio::task::spawn_blocking(move || {
                 let phase = Phase::start("diagnostics.collect");
-                let mut sessions = diagnostic_sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if analysis_revision.load(Ordering::SeqCst) != revision {
+                let cancelled = || analysis_revision.load(Ordering::SeqCst) != revision;
+                let Some(mut sessions) =
+                    AnalysisSessions::lock_cancellable(&diagnostic_sessions, &cancelled)
+                else {
                     drop(phase);
                     return Ok(None);
-                }
+                };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     collect_workspace_diagnostics_cancellable(
                         &docs,
                         compile_options,
                         &mut sessions,
-                        || analysis_revision.load(Ordering::SeqCst) != revision,
+                        &cancelled,
                     )
                 }));
                 if let Ok(published) = result {
@@ -2271,63 +2304,78 @@ impl Backend {
         if projects.is_empty() {
             return;
         }
-        let overlays = Arc::new(
-            self.docs
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|(uri, document)| {
-                    uri.to_file_path()
-                        .ok()
-                        .map(|path| (path, document.text.clone()))
-                })
-                .collect::<HashMap<_, _>>(),
-        );
         for project in projects {
             let token = self.workspace.begin_rebuild(&project);
             let workspace = Arc::clone(&self.workspace);
             let sessions = Arc::clone(&self.sessions);
-            let overlays = Arc::clone(&overlays);
+            let docs = Arc::clone(&self.docs);
+            let input_revision = Arc::clone(&self.diagnostic_revision);
             let client = self.client.clone();
             let options = self.compile_options;
             tokio::spawn(async move {
-                tokio::time::sleep(INDEX_DEBOUNCE).await;
-                if !workspace.is_current(&token) {
-                    return;
-                }
-                let workspace_for_build = Arc::clone(&workspace);
-                let token_for_build = token.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    project_index_for_root_cancellable(
-                        &project,
-                        overlays.as_ref(),
-                        options,
-                        sessions.as_ref(),
-                        &|| !workspace_for_build.is_current(&token_for_build),
-                    )
-                })
-                .await;
-                match result {
-                    Ok(Ok(Some(index))) => {
-                        workspace.install(token, index);
+                loop {
+                    tokio::time::sleep(INDEX_DEBOUNCE).await;
+                    if !workspace.is_current(&token) {
+                        return;
                     }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(error)) => {
-                        client
-                            .log_message(
-                                MessageType::WARNING,
-                                format!("failed to index workspace project: {error}"),
-                            )
-                            .await;
+                    let (revision, overlays) = {
+                        let docs = docs.lock().unwrap();
+                        let revision = input_revision.load(Ordering::SeqCst);
+                        let overlays = docs
+                            .iter()
+                            .filter_map(|(uri, document)| {
+                                uri.to_file_path()
+                                    .ok()
+                                    .map(|path| (path, document.text.clone()))
+                            })
+                            .collect::<HashMap<_, _>>();
+                        (revision, overlays)
+                    };
+                    let workspace_for_build = Arc::clone(&workspace);
+                    let token_for_build = token.clone();
+                    let inputs_for_build = Arc::clone(&input_revision);
+                    let sessions = Arc::clone(&sessions);
+                    let project = project.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        project_index_for_root_cancellable(
+                            &project,
+                            &overlays,
+                            options,
+                            sessions.as_ref(),
+                            &|| {
+                                !workspace_for_build.is_current(&token_for_build)
+                                    || inputs_for_build.load(Ordering::SeqCst) != revision
+                            },
+                        )
+                    })
+                    .await;
+                    if !workspace.is_current(&token) {
+                        return;
                     }
-                    Err(error) => {
-                        client
-                            .log_message(
-                                MessageType::ERROR,
-                                format!("workspace indexing task failed: {error}"),
-                            )
-                            .await;
+                    match result {
+                        Ok(Ok(_)) if input_revision.load(Ordering::SeqCst) != revision => continue,
+                        Ok(Ok(Some(index))) => {
+                            workspace.install(token, index);
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(error)) => {
+                            client
+                                .log_message(
+                                    MessageType::WARNING,
+                                    format!("failed to index workspace project: {error}"),
+                                )
+                                .await;
+                        }
+                        Err(error) => {
+                            client
+                                .log_message(
+                                    MessageType::ERROR,
+                                    format!("workspace indexing task failed: {error}"),
+                                )
+                                .await;
+                        }
                     }
+                    break;
                 }
             });
         }

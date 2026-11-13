@@ -12,6 +12,36 @@ use std::{
 };
 
 #[test]
+fn editor_analysis_keeps_recovered_hir_without_accepting_invalid_programs() {
+    let source = "struct Value { field: i32 }\nfun unfinished() { let pending = ; }\n";
+    let options = CompileOptions {
+        use_std: false,
+        ..Default::default()
+    };
+    let mut session = CheckSession::new();
+    let resolved = session.resolve_with_options(source, options);
+    let inferred = session
+        .infer_with_options_cancellable(source, options, || false)
+        .unwrap();
+    for result in [resolved, inferred] {
+        assert!(!result.parse_errors.is_empty());
+        assert!(result.hir.is_some());
+        assert!(result.scope_graph.is_some());
+        assert!(result.mir_module.is_none());
+        assert!(!result.success());
+    }
+    for result in [
+        session.check_with_options(source, options),
+        compile_with_options(source, options),
+    ] {
+        assert!(!result.parse_errors.is_empty());
+        assert!(result.hir.is_none());
+        assert!(result.mir_module.is_none());
+        assert!(!result.success());
+    }
+}
+
+#[test]
 fn a_string_view_from_a_mut_field_prevents_freeing_its_buffer() {
     let result = compile(
         r#"

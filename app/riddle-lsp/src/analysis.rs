@@ -175,9 +175,9 @@ pub fn analyze_document_cancellable<S: BuildHasher>(
             })
             .collect::<HashMap<_, _>>();
         let session = sessions.project(&root);
-        let mut session = session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut session) = AnalysisSessions::lock_cancellable(&session, cancelled) else {
+            return Ok(None);
+        };
         let analysis = match depth {
             AnalysisDepth::Resolve => clue::resolve_project_with_session_cancellable(
                 &root,
@@ -215,9 +215,9 @@ pub fn analyze_document_cancellable<S: BuildHasher>(
     }
 
     let session = sessions.standalone(uri);
-    let mut session = session
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut session) = AnalysisSessions::lock_cancellable(&session, cancelled) else {
+        return Ok(None);
+    };
     let path = uri.to_file_path().ok().map(normalized_path);
     let mut analysis = analyze_standalone_source_cancellable(
         &document.text,

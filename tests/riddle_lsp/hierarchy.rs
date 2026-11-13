@@ -1,6 +1,6 @@
 use super::*;
 
-fn hierarchy_index(name: &str, source: &str) -> (PathBuf, ProjectIndex) {
+fn hierarchy_index(name: &str, source: &str) -> (PathBuf, std::sync::Arc<ProjectIndex>) {
     let root = temp_root(name);
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(

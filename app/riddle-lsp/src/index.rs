@@ -1,7 +1,9 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, HashMap},
     hash::BuildHasher,
     path::PathBuf,
+    sync::Arc,
 };
 
 use lsp_types::{Location, Range, SymbolInformation, SymbolKind};
@@ -196,7 +198,27 @@ impl ProjectIndex {
     pub(crate) fn from_analysis(analysis: &DocumentAnalysis) -> Option<Self> {
         let project = analysis.project_root.clone()?;
         let hir = analysis.result.hir.as_ref()?;
-        let symbols = collect_symbols(analysis, hir);
+        let source = IndexSource {
+            analysis,
+            files: RefCell::default(),
+            names: RefCell::default(),
+        };
+        let symbols = crate::server::measure("index.symbols", || collect_symbols(&source, hir));
+        let mut names = source.names.borrow_mut();
+        names.clear();
+        for symbol in &symbols {
+            names
+                .entry((
+                    symbol.key.source.clone(),
+                    rowan::TextRange::new(
+                        symbol.name_source_range.start.into(),
+                        symbol.name_source_range.end.into(),
+                    ),
+                    symbol.key.kind,
+                ))
+                .or_insert_with(|| symbol.key.clone());
+        }
+        drop(names);
 
         let mut files = analysis
             .files
@@ -205,8 +227,8 @@ impl ProjectIndex {
             .map(normalized_path)
             .collect::<BTreeSet<_>>();
         files.insert(normalized_path(project.join(clue::CLUE_PROJECT_FILE_NAME)));
-        let calls = build_call_edges(analysis, hir, &symbols);
-        let types = build_type_relations(analysis, hir, &symbols);
+        let calls = crate::server::measure("index.calls", || build_call_edges(&source, hir));
+        let types = crate::server::measure("index.types", || build_type_relations(&source, hir));
         Some(Self::from_parts(
             project,
             analysis.project_revision,
@@ -235,7 +257,38 @@ impl ProjectIndex {
     }
 }
 
-fn collect_symbols(analysis: &DocumentAnalysis, hir: &hir::HirFile) -> Vec<IndexedSymbol> {
+struct IndexFile {
+    path: PathBuf,
+    uri: Option<lsp_types::Url>,
+    lines: LineIndex,
+}
+
+struct IndexSource<'a> {
+    analysis: &'a DocumentAnalysis,
+    files: RefCell<HashMap<PathBuf, IndexFile>>,
+    names: RefCell<HashMap<(PathBuf, rowan::TextRange, IndexedSymbolKind), SymbolKey>>,
+}
+
+impl IndexSource<'_> {
+    fn with_file<T>(
+        &self,
+        mapped: &riddlec::pipeline::MappedSource<'_>,
+        f: impl FnOnce(&IndexFile) -> T,
+    ) -> T {
+        let mut files = self.files.borrow_mut();
+        let file = files.entry(mapped.path.to_path_buf()).or_insert_with(|| {
+            let path = normalized_path(mapped.path.to_path_buf());
+            IndexFile {
+                uri: lsp_types::Url::from_file_path(&path).ok(),
+                path,
+                lines: LineIndex::new(mapped.source),
+            }
+        });
+        f(file)
+    }
+}
+
+fn collect_symbols(analysis: &IndexSource<'_>, hir: &hir::HirFile) -> Vec<IndexedSymbol> {
     let mut symbols = Vec::new();
     collect_items(analysis, hir, &hir.item_tree.top_level, None, &mut symbols);
     collect_unreachable_symbols(analysis, hir, &mut symbols);
@@ -245,7 +298,7 @@ fn collect_symbols(analysis: &DocumentAnalysis, hir: &hir::HirFile) -> Vec<Index
 }
 
 fn collect_unreachable_symbols(
-    analysis: &DocumentAnalysis,
+    analysis: &IndexSource<'_>,
     hir: &hir::HirFile,
     symbols: &mut Vec<IndexedSymbol>,
 ) {
@@ -391,7 +444,7 @@ fn collect_unreachable_symbols(
 #[allow(clippy::too_many_arguments)]
 fn push_unreachable_symbol(
     symbols: &mut Vec<IndexedSymbol>,
-    analysis: &DocumentAnalysis,
+    analysis: &IndexSource<'_>,
     kind: IndexedSymbolKind,
     name: &str,
     detail: String,
@@ -407,7 +460,7 @@ fn push_unreachable_symbol(
 #[allow(clippy::too_many_arguments)]
 fn push_unreachable_symbol_with_container(
     symbols: &mut Vec<IndexedSymbol>,
-    analysis: &DocumentAnalysis,
+    analysis: &IndexSource<'_>,
     kind: IndexedSymbolKind,
     name: &str,
     detail: String,
@@ -416,7 +469,7 @@ fn push_unreachable_symbol_with_container(
     container: Option<&str>,
     is_public: bool,
 ) {
-    if symbol_key_for_range(analysis, symbols, name_range, kind).is_none() {
+    if symbol_key_for_range(analysis, name_range, kind).is_none() {
         push_symbol(
             symbols, analysis, kind, name, detail, extent, name_range, container, is_public,
         );
@@ -424,7 +477,7 @@ fn push_unreachable_symbol_with_container(
 }
 
 fn collect_items(
-    analysis: &DocumentAnalysis,
+    analysis: &IndexSource<'_>,
     hir: &hir::HirFile,
     items: &[TopLevelItem],
     container: Option<&str>,
@@ -641,16 +694,11 @@ fn joined_container(parent: Option<&str>, name: &str) -> String {
     parent.map_or_else(|| name.to_string(), |parent| format!("{parent}::{name}"))
 }
 
-fn build_call_edges(
-    analysis: &DocumentAnalysis,
-    hir: &hir::HirFile,
-    symbols: &[IndexedSymbol],
-) -> Vec<CallEdge> {
+fn build_call_edges(analysis: &IndexSource<'_>, hir: &hir::HirFile) -> Vec<CallEdge> {
     let mut grouped = HashMap::<(SymbolKey, SymbolKey), Vec<Range>>::new();
     for (function, body) in &hir.function_bodies {
         let Some(caller) = symbol_key_for_range(
             analysis,
-            symbols,
             hir.item_tree.functions[*function].name_range,
             IndexedSymbolKind::Function,
         ) else {
@@ -660,9 +708,9 @@ fn build_call_edges(
             let Expr::Call { callee, .. } = value else {
                 continue;
             };
-            let target_range = call_target_range(analysis, hir, *body, *callee);
+            let target_range = call_target_range(analysis.analysis, hir, *body, *callee);
             let Some(target) = target_range.and_then(|range| {
-                symbol_key_for_range(analysis, symbols, range, IndexedSymbolKind::Function)
+                symbol_key_for_range(analysis, range, IndexedSymbolKind::Function)
             }) else {
                 continue;
             };
@@ -735,11 +783,7 @@ fn call_target_range(
         )
 }
 
-fn build_type_relations(
-    analysis: &DocumentAnalysis,
-    hir: &hir::HirFile,
-    symbols: &[IndexedSymbol],
-) -> TypeRelations {
+fn build_type_relations(analysis: &IndexSource<'_>, hir: &hir::HirFile) -> TypeRelations {
     let mut supertypes = HashMap::<SymbolKey, BTreeSet<SymbolKey>>::new();
     let mut subtypes = HashMap::<SymbolKey, BTreeSet<SymbolKey>>::new();
     let mut connect = |subtype: SymbolKey, supertype: SymbolKey| {
@@ -751,8 +795,7 @@ fn build_type_relations(
     };
 
     for (_, tr) in hir.item_tree.traits.iter() {
-        let Some(child) =
-            symbol_key_for_range(analysis, symbols, tr.name_range, IndexedSymbolKind::Trait)
+        let Some(child) = symbol_key_for_range(analysis, tr.name_range, IndexedSymbolKind::Trait)
         else {
             continue;
         };
@@ -761,7 +804,7 @@ fn build_type_relations(
                 continue;
             };
             if let Some(parent) =
-                symbol_key_for_range(analysis, symbols, parent_range, IndexedSymbolKind::Trait)
+                symbol_key_for_range(analysis, parent_range, IndexedSymbolKind::Trait)
             {
                 connect(child.clone(), parent);
             }
@@ -775,15 +818,14 @@ fn build_type_relations(
         else {
             continue;
         };
-        let Some(supertype) =
-            symbol_key_for_range(analysis, symbols, trait_range, IndexedSymbolKind::Trait)
+        let Some(supertype) = symbol_key_for_range(analysis, trait_range, IndexedSymbolKind::Trait)
         else {
             continue;
         };
         let Some((kind, range)) = resolved_nominal_range(hir, &implementation.self_ty) else {
             continue;
         };
-        if let Some(subtype) = symbol_key_for_range(analysis, symbols, range, kind) {
+        if let Some(subtype) = symbol_key_for_range(analysis, range, kind) {
             connect(subtype, supertype);
         }
     }
@@ -830,35 +872,30 @@ fn resolved_nominal_range(
 }
 
 fn symbol_key_for_range(
-    analysis: &DocumentAnalysis,
-    symbols: &[IndexedSymbol],
+    analysis: &IndexSource<'_>,
     range: rowan::TextRange,
     kind: IndexedSymbolKind,
 ) -> Option<SymbolKey> {
-    let mapped = analysis.source_map.as_ref()?.map_range(range)?;
-    let source = normalized_path(mapped.path.to_path_buf());
-    let start = u32::from(mapped.range.start());
-    let end = u32::from(mapped.range.end());
-    symbols
-        .iter()
-        .find(|symbol| {
-            symbol.key.source == source
-                && symbol.name_source_range.start == start
-                && symbol.name_source_range.end == end
-                && symbol.key.kind == kind
-        })
-        .map(|symbol| symbol.key.clone())
+    let mapped = analysis.analysis.source_map.as_ref()?.map_range(range)?;
+    let source = analysis.with_file(&mapped, |file| file.path.clone());
+    analysis
+        .names
+        .borrow()
+        .get(&(source, mapped.range, kind))
+        .cloned()
 }
 
-fn mapped_lsp_range(analysis: &DocumentAnalysis, range: rowan::TextRange) -> Option<Range> {
-    let mapped = analysis.source_map.as_ref()?.map_range(range)?;
-    LineIndex::new(mapped.source).range(mapped.source, mapped.range)
+fn mapped_lsp_range(analysis: &IndexSource<'_>, range: rowan::TextRange) -> Option<Range> {
+    let mapped = analysis.analysis.source_map.as_ref()?.map_range(range)?;
+    analysis.with_file(&mapped, |file| {
+        file.lines.range(mapped.source, mapped.range)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn push_symbol(
     symbols: &mut Vec<IndexedSymbol>,
-    analysis: &DocumentAnalysis,
+    analysis: &IndexSource<'_>,
     kind: IndexedSymbolKind,
     name: &str,
     detail: String,
@@ -867,18 +904,19 @@ fn push_symbol(
     container_name: Option<&str>,
     is_public: bool,
 ) {
-    let Some(source_map) = &analysis.source_map else {
+    let Some(source_map) = &analysis.analysis.source_map else {
         return;
     };
     let Some(mapped) = source_map.map_range(extent) else {
         return;
     };
-    let source = normalized_path(mapped.path.to_path_buf());
-    let Ok(uri) = lsp_types::Url::from_file_path(&source) else {
-        return;
-    };
-    let index = LineIndex::new(mapped.source);
-    let Some(range) = index.range(mapped.source, mapped.range) else {
+    let Some((source, uri, range)) = analysis.with_file(&mapped, |file| {
+        Some((
+            file.path.clone(),
+            file.uri.clone()?,
+            file.lines.range(mapped.source, mapped.range)?,
+        ))
+    }) else {
         return;
     };
     // The name span is what `selectionRange` reports; it is clamped into the
@@ -886,20 +924,29 @@ fn push_symbol(
     let Some(name_mapped) = source_map.map_range(name_range) else {
         return;
     };
-    let Some(selection_range) = index.range(name_mapped.source, name_mapped.range) else {
+    let Some(selection_range) = analysis.with_file(&name_mapped, |file| {
+        file.lines.range(name_mapped.source, name_mapped.range)
+    }) else {
         return;
     };
+    let key = SymbolKey {
+        project: analysis
+            .analysis
+            .project_root
+            .clone()
+            .expect("project symbols require a project root"),
+        source,
+        start: mapped.range.start().into(),
+        end: mapped.range.end().into(),
+        kind,
+    };
+    analysis
+        .names
+        .borrow_mut()
+        .entry((key.source.clone(), name_mapped.range, kind))
+        .or_insert_with(|| key.clone());
     symbols.push(IndexedSymbol {
-        key: SymbolKey {
-            project: analysis
-                .project_root
-                .clone()
-                .expect("project symbols require a project root"),
-            source,
-            start: mapped.range.start().into(),
-            end: mapped.range.end().into(),
-            kind,
-        },
+        key,
         name: name.into(),
         detail,
         location: Location { uri, range },
@@ -916,7 +963,7 @@ pub fn project_index_for_document_cancellable<S: BuildHasher>(
     options: CompileOptions,
     sessions: &AnalysisSessions,
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<ProjectIndex>, String> {
+) -> Result<Option<Arc<ProjectIndex>>, String> {
     let Some(analysis) = analyze_document_cancellable(
         uri,
         docs,
@@ -928,7 +975,7 @@ pub fn project_index_for_document_cancellable<S: BuildHasher>(
     else {
         return Ok(None);
     };
-    Ok(ProjectIndex::from_analysis(&analysis))
+    Ok(sessions.project_index(&analysis, cancelled))
 }
 
 #[cfg(feature = "test")]
@@ -942,7 +989,7 @@ pub fn project_index_for_document<S: BuildHasher>(
     docs: &HashMap<lsp_types::Url, Document, S>,
     options: CompileOptions,
     sessions: &AnalysisSessions,
-) -> Result<Option<ProjectIndex>, String> {
+) -> Result<Option<Arc<ProjectIndex>>, String> {
     project_index_for_document_cancellable(uri, docs, options, sessions, &|| false)
 }
 
@@ -952,12 +999,12 @@ pub fn project_index_for_root_cancellable<S: BuildHasher>(
     options: CompileOptions,
     sessions: &AnalysisSessions,
     cancelled: &impl Fn() -> bool,
-) -> Result<Option<ProjectIndex>, String> {
+) -> Result<Option<Arc<ProjectIndex>>, String> {
     let root = normalized_path(root.to_path_buf());
     let session = sessions.project(&root);
-    let mut session = session
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut session) = AnalysisSessions::lock_cancellable(&session, cancelled) else {
+        return Ok(None);
+    };
     let analysis = clue::infer_project_with_session_cancellable(
         &root,
         overlays,
@@ -984,7 +1031,7 @@ pub fn project_index_for_root_cancellable<S: BuildHasher>(
         project_revision,
         files,
     };
-    Ok(ProjectIndex::from_analysis(&document_analysis))
+    Ok(sessions.project_index(&document_analysis, cancelled))
 }
 
 #[cfg(feature = "test")]
@@ -998,7 +1045,7 @@ pub fn project_index_for_root<S: BuildHasher>(
     overlays: &HashMap<PathBuf, String, S>,
     options: CompileOptions,
     sessions: &AnalysisSessions,
-) -> Result<Option<ProjectIndex>, String> {
+) -> Result<Option<Arc<ProjectIndex>>, String> {
     project_index_for_root_cancellable(root, overlays, options, sessions, &|| false)
 }
 

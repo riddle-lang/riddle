@@ -140,15 +140,22 @@ impl WorkspaceState {
     /// # Panics
     ///
     /// Panics if the workspace lock is poisoned.
-    pub fn install(&self, token: RebuildToken, index: ProjectIndex) -> bool {
+    pub fn install(&self, token: RebuildToken, index: impl Into<Arc<ProjectIndex>>) -> bool {
+        let index = index.into();
         let mut data = self.inner.write().unwrap();
         if data.project_generations.get(&token.project) != Some(&token.generation)
             || normalized_path(index.project.clone()) != token.project
         {
             return false;
         }
+        if data
+            .snapshots
+            .get(&token.project)
+            .is_some_and(|current| Arc::ptr_eq(current, &index))
+        {
+            return true;
+        }
         remove_snapshot(&mut data, &token.project);
-        let index = Arc::new(index);
         for file in &index.files {
             data.file_projects
                 .entry(normalized_path(file.clone()))

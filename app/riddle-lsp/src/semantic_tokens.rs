@@ -292,14 +292,25 @@ fn semantic_tokens_from_analysis_range(
     }
 
     if let Some(hir) = &analysis.result.hir {
+        let mut symbol_tokens = Vec::new();
         collect_hir_symbol_tokens(
             hir,
             analysis,
             document_source,
             &tokens,
             default_library_source,
-            &mut raw_tokens,
+            &mut symbol_tokens,
         );
+        // Recovered declarations can use an entire error node as a missing name's range.
+        raw_tokens.extend(symbol_tokens.into_iter().filter(|symbol| {
+            let start = usize::from(symbol.range.start());
+            let index = tokens.partition_point(|token| token.span.start < start);
+            tokens.get(index).is_some_and(|token| {
+                token.kind == SyntaxKind::Ident
+                    && token.span.start == start
+                    && token.span.end == usize::from(symbol.range.end())
+            })
+        }));
     }
 
     encode_semantic_tokens(

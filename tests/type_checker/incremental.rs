@@ -12,6 +12,50 @@ fn diagnostics_with_code(result: &TypeCheckResult, code: &str) -> Vec<Diagnostic
 }
 
 #[test]
+fn cancelled_type_checks_preserve_the_last_complete_cache() {
+    let mut parser = IncrementalParser::new();
+    let parse =
+        parser.set_source("fun changed() -> i32 { 1 } fun bad() -> i32 { true } fun stable() {}");
+    let hir = lower_and_resolve(parse);
+    let mut checker = IncrementalTypeChecker::new();
+    let initial = checker.check_with_syntax(&hir, &parser.current_parse().unwrap().syntax());
+    assert_eq!(initial.stats.checked_bodies, 3);
+    let mut expected_stats = initial.stats;
+
+    for prefix in ["// first edit\n", "// second edit is longer\n"] {
+        let source = format!(
+            "{prefix}fun changed() -> i32 {{ 200 }} fun bad() -> i32 {{ true }} fun stable() {{}}"
+        );
+        let parse = parser.set_source(&source);
+        let hir = lower_and_resolve(parse);
+        let syntax = parser.current_parse().unwrap().syntax();
+        for cancel_at in [0, 2, 4] {
+            let polls = std::cell::Cell::new(0);
+            assert!(
+                checker
+                    .check_with_syntax_cancellable(&hir, &syntax, &|| {
+                        let poll = polls.get();
+                        polls.set(poll + 1);
+                        poll >= cancel_at
+                    })
+                    .is_none()
+            );
+            assert_eq!(checker.last_stats(), expected_stats);
+        }
+        let completed = checker.check_with_syntax(&hir, &syntax);
+        assert_eq!(
+            completed.stats.checked_bodies,
+            if prefix == "// first edit\n" { 1 } else { 0 }
+        );
+        assert_eq!(
+            diagnostics_with_code(&completed.result, "E0001"),
+            diagnostics_with_code(&check_hir(&hir), "E0001")
+        );
+        expected_stats = completed.stats;
+    }
+}
+
+#[test]
 fn incremental_reports_unsized_declarations() {
     let mut parser = IncrementalParser::new();
     let parse = parser.set_source(

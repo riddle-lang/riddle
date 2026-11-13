@@ -1,6 +1,98 @@
 use super::*;
 
 #[test]
+fn project_index_cache_reuses_snapshots_and_tracks_input_changes() {
+    let root = temp_root("workspace-index-cache");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Clue.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let main = root.join("src/main.rid");
+    let util = root.join("src/util.rid");
+    let source = "mod util; pub fun main() { util::helper(); }";
+    fs::write(&main, source).unwrap();
+    fs::write(&util, "pub fun helper() {}").unwrap();
+    let options = CompileOptions {
+        use_std: false,
+        ..Default::default()
+    };
+    let sessions = AnalysisSessions::default();
+    let overlays = HashMap::from([(main.clone(), source.to_string())]);
+    let first = project_index_for_root(&root, &overlays, options, &sessions)
+        .unwrap()
+        .unwrap();
+    let second = project_index_for_root(&root, &overlays, options, &sessions)
+        .unwrap()
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+    let uri = lsp_types::Url::from_file_path(&main).unwrap();
+    let mut docs = HashMap::from([(uri.clone(), Document::new(source, Some(1)))]);
+    let document = project_index_for_document(&uri, &docs, options, &sessions)
+        .unwrap()
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &document));
+    let workspace = WorkspaceState::default();
+    assert!(workspace.install(workspace.begin_rebuild(&root), document.clone()));
+    assert!(std::sync::Arc::ptr_eq(
+        &document,
+        &workspace.snapshot(&root).unwrap()
+    ));
+    assert!(workspace.install(workspace.begin_rebuild(&root), document.clone()));
+    assert!(std::sync::Arc::ptr_eq(
+        &document,
+        &workspace.snapshot(&root).unwrap()
+    ));
+
+    docs.insert(
+        uri.clone(),
+        Document::new(source.replace("main", "changed"), Some(2)),
+    );
+    let changed = project_index_for_document(&uri, &docs, options, &sessions)
+        .unwrap()
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &changed));
+    assert!(
+        changed
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == "changed")
+    );
+    assert!(!changed.symbols.iter().any(|symbol| symbol.name == "main"));
+    assert!(first.symbols.iter().any(|symbol| symbol.name == "main"));
+
+    fs::write(&util, "pub fun helper() {} pub fun added_on_disk() {}").unwrap();
+    let disk_changed = project_index_for_document(&uri, &docs, options, &sessions)
+        .unwrap()
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&changed, &disk_changed));
+    assert!(
+        disk_changed
+            .symbols
+            .iter()
+            .any(|symbol| symbol.name == "added_on_disk")
+    );
+
+    fs::write(
+        root.join("Clue.toml"),
+        "[package]\nname = \"renamed_app\"\n",
+    )
+    .unwrap();
+    let manifest_changed = project_index_for_document(&uri, &docs, options, &sessions)
+        .unwrap()
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&disk_changed, &manifest_changed));
+    let repeated = project_index_for_document(&uri, &docs, options, &sessions)
+        .unwrap()
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&manifest_changed, &repeated));
+    let closed = project_index_for_root(&root, &HashMap::new(), options, &sessions)
+        .unwrap()
+        .unwrap();
+    assert!(closed.symbols.iter().any(|symbol| symbol.name == "main"));
+    assert!(!closed.symbols.iter().any(|symbol| symbol.name == "changed"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn workspace_index_warms_project_without_open_documents() {
     let root = temp_root("workspace-index-warm");
     fs::create_dir_all(root.join("src")).unwrap();

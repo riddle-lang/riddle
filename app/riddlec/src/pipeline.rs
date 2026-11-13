@@ -1751,7 +1751,8 @@ fn run_pipeline_with_state_cancellable_and_names(
 
     let parse_errors = parse_errors_for_source(parse, options.use_std, user_source);
 
-    if !parse_errors.is_empty() {
+    // Editor queries need the recovered tree while the user is still typing.
+    if !parse_errors.is_empty() && matches!(depth, PipelineDepth::Check | PipelineDepth::Build) {
         return Some(parse_failure(parse_errors));
     }
 
@@ -1789,7 +1790,7 @@ fn run_pipeline_with_state_cancellable_and_names(
     // 4. Type check
     let type_result = match incremental_type_checker {
         Some(checker) => {
-            let checked = checker.check_with_syntax(&hir, &syntax);
+            let checked = checker.check_with_syntax_cancellable(&hir, &syntax, cancelled)?;
             // Reuse is the whole point of the incremental checker: if the
             // standard library is being re-checked on every keystroke, the
             // counters say so.

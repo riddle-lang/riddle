@@ -485,9 +485,9 @@ fn project_diagnostics(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<ProjectDiagnostics>, String> {
     let checker = analysis_sessions.project(root);
-    let mut checker = checker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(mut checker) = AnalysisSessions::lock_cancellable(&checker, cancelled) else {
+        return Ok(None);
+    };
     let analysis = clue::check_project_with_session_cancellable(
         root,
         overlays,

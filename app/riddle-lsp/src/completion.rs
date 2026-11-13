@@ -123,14 +123,11 @@ pub fn completion_items_for_document<S: BuildHasher>(
         // Waiting for the project session is invisible to the phase timings
         // that follow, and it is where a completion lands whenever the
         // diagnostics pass holds the same session.
-        let mut session = measure("completion.session_lock_wait", || {
-            session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        if cancelled() {
+        let Some(mut session) = measure("completion.session_lock_wait", || {
+            AnalysisSessions::lock_cancellable(&session, &cancelled)
+        }) else {
             return Ok(None);
-        }
+        };
         let mut analyze = |overlays: &HashMap<PathBuf, String>| {
             if completion_needs_type_check(site.context) {
                 clue::infer_project_with_session_cancellable(
@@ -190,9 +187,10 @@ pub fn completion_items_for_document<S: BuildHasher>(
             // fingerprint, so alternating sources do not evict each other.
             drop(session);
             let session = sessions.project(&root);
-            let mut fb_session = session
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(mut fb_session) = AnalysisSessions::lock_cancellable(&session, &cancelled)
+            else {
+                return Ok(None);
+            };
             // Restore the original (non-marked) overlay so the fallback sees
             // the unmodified source.
             let mut fb_overlays = overlays.clone();
@@ -283,12 +281,7 @@ fn standalone_completion_items(
 ) -> Option<Vec<CompletionItem>> {
     let mut marked = marked_completion_source(&document.text, site);
     let session = sessions.standalone(uri);
-    let mut session = session
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if cancelled() {
-        return None;
-    }
+    let mut session = AnalysisSessions::lock_cancellable(&session, cancelled)?;
     let result = if completion_needs_type_check(site.context) {
         session.infer_with_options_cancellable(&marked, compile_options, cancelled)
     } else {
@@ -323,9 +316,7 @@ fn standalone_completion_items(
     {
         drop(session);
         let fallback = sessions.standalone(uri);
-        let mut fallback = fallback
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fallback = AnalysisSessions::lock_cancellable(&fallback, cancelled)?;
         fallback.resolve_with_options_cancellable(&document.text, compile_options, cancelled)
     } else {
         None
@@ -618,49 +609,18 @@ pub fn completion_items_for_source(
     position: lsp_types::Position,
     compile_options: CompileOptions,
 ) -> Vec<CompletionItem> {
-    let Some(site) = completion_site(source, position) else {
-        return Vec::new();
-    };
-    let mut analyzed_source = marked_completion_source(source, &site);
-    if site.context == CompletionContext::ImplBody {
-        // A bare identifier is not a valid impl member, so the marker would
-        // break parsing and take the item tree down with it. Substitute a
-        // well-formed placeholder method instead; the marker reference is not
-        // used in this context.
-        let marker_range = site.start..site.start + COMPLETION_MARKER.len();
-        analyzed_source.replace_range(marker_range, "fun __riddle_completion() {}");
-    }
-    let analyze = if completion_needs_type_check(site.context) {
-        riddlec::pipeline::check_with_options
-    } else {
-        riddlec::pipeline::resolve_with_options
-    };
-    let mut resolved = analyze(&analyzed_source, compile_options);
-    let marker_end = site.start + COMPLETION_MARKER.len();
-    if resolved.hir.is_none()
-        && site.context != CompletionContext::ImplBody
-        && !analyzed_source[marker_end..].trim_start().starts_with(';')
-    {
-        analyzed_source.insert(marker_end, ';');
-        resolved = analyze(&analyzed_source, compile_options);
-    }
-    let fallback = (matches!(
-        site.context,
-        CompletionContext::General | CompletionContext::Type
-    ) && resolved
-        .hir
-        .as_ref()
-        .zip(resolved.scope_graph.as_ref())
-        .is_some_and(|(_, graph)| completion_marker_reference(graph).is_none()))
-    .then(|| riddlec::pipeline::resolve_with_options(source, compile_options));
-    let mut items = completion_items_from_result(
-        &resolved,
-        &site,
-        fallback.as_ref().and_then(|result| result.hir.as_ref()),
-    );
-    collect_standard_macro_completions(&site, &mut items);
-    attach_completion_edits(source, &site, &mut items);
-    items
+    let uri = lsp_types::Url::parse("untitled:riddle-completion.rid").unwrap();
+    let docs = HashMap::from([(uri.clone(), Document::new(source, None))]);
+    completion_items_for_document(
+        &uri,
+        &docs,
+        position,
+        compile_options,
+        &AnalysisSessions::default(),
+        || false,
+    )
+    .unwrap_or_default()
+    .unwrap_or_default()
 }
 
 fn completion_site(source: &str, position: lsp_types::Position) -> Option<CompletionSite> {

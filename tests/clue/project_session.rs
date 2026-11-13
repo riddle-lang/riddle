@@ -30,6 +30,55 @@ fn has_c_compiler() -> bool {
 }
 
 #[test]
+fn failed_checks_do_not_hide_recovered_editor_analysis() {
+    let root = temp_root("recovered-analysis-cache");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Clue.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let main = root.join("src/main.rid");
+    let source = "struct Value { field: i32 } fun main() { let pending = ; }";
+    fs::write(&main, source).unwrap();
+    let options = CompileOptions {
+        use_std: false,
+        ..Default::default()
+    };
+    for revisit in [false, true] {
+        let mut session = ProjectSession::default();
+        let overlays = HashMap::from([(main.clone(), source.to_string())]);
+        let checked =
+            clue::check_project_with_session(&root, &overlays, options, &mut session).unwrap();
+        assert!(checked.result.hir.is_none());
+        if revisit {
+            resolve_project_with_session(
+                &root,
+                &HashMap::from([(main.clone(), "fun main() {}".to_string())]),
+                options,
+                &mut session,
+            )
+            .unwrap();
+        }
+        let inferred = clue::infer_project_with_session_cancellable(
+            &root,
+            &overlays,
+            options,
+            &mut session,
+            || false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(inferred.result.hir.is_some(), "revisit: {revisit}");
+        assert!(!inferred.result.parse_errors.is_empty());
+        let checked =
+            clue::check_project_with_session(&root, &overlays, options, &mut session).unwrap();
+        assert!(checked.result.hir.is_none());
+        let resolved =
+            resolve_project_with_session(&root, &overlays, options, &mut session).unwrap();
+        assert!(resolved.result.hir.is_some());
+        assert!(!resolved.result.parse_errors.is_empty());
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn project_session_reuses_analysis_for_unchanged_inputs() {
     let root = temp_root("analysis-cache");
     fs::create_dir_all(root.join("src")).unwrap();
@@ -72,6 +121,36 @@ fn project_session_reuses_analysis_for_unchanged_inputs() {
     )
     .unwrap();
     assert!(Arc::ptr_eq(&checked.result, &resolved_after_check.result));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn opening_and_closing_overlays_preserve_unchanged_body_caches() {
+    let root = temp_root("overlay-body-cache");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("Clue.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let main = root.join("src/main.rid");
+    let source = "fun first() -> i32 { 1 } fun second() -> i32 { 2 } fun main() -> i32 { 3 }";
+    fs::write(&main, source).unwrap();
+    let options = CompileOptions {
+        use_std: false,
+        ..Default::default()
+    };
+    let mut session = ProjectSession::default();
+    clue::check_project_with_session(&root, &HashMap::new(), options, &mut session).unwrap();
+    let overlays = HashMap::from([(main.clone(), source.replace("{ 3 }", "{ 4 }"))]);
+    let opened = clue::check_project_with_session(&root, &overlays, options, &mut session).unwrap();
+    assert!(opened.result.success());
+    assert_eq!(session.last_check_stats().checked_bodies, 1);
+    assert_eq!(session.last_check_stats().reused_bodies, 2);
+
+    fs::write(&main, source.replace("{ 3 }", "{ 5 }")).unwrap();
+    let closed =
+        clue::check_project_with_session(&root, &HashMap::new(), options, &mut session).unwrap();
+    assert!(closed.result.success());
+    assert!(closed.source.source.contains("{ 5 }"));
+    assert_eq!(session.last_check_stats().checked_bodies, 1);
+    assert_eq!(session.last_check_stats().reused_bodies, 2);
     let _ = fs::remove_dir_all(root);
 }
 

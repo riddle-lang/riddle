@@ -2,14 +2,19 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, TryLockError, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use riddlec::pipeline::CheckSession;
 
-use crate::server::Document;
+use crate::{analysis::DocumentAnalysis, index::ProjectIndex, server::Document};
+
+struct CachedIndex {
+    analysis: Weak<riddlec::pipeline::CompileResult>,
+    index: Arc<ProjectIndex>,
+}
 
 /// Logs when an analysis session is created, under `RIDDLEC_PHASE_TIMING`.
 ///
@@ -27,11 +32,30 @@ fn trace_session(event: &str, key: &str) {
 pub struct AnalysisSessions {
     standalone: Mutex<HashMap<lsp_types::Url, Arc<Mutex<CheckSession>>>>,
     projects: Mutex<HashMap<PathBuf, Arc<Mutex<clue::ProjectSession>>>>,
+    indexes: Mutex<HashMap<PathBuf, CachedIndex>>,
     /// Process-unique identity of the shared session set in latency traces.
     id: AtomicU64,
 }
 
 impl AnalysisSessions {
+    pub(crate) fn lock_cancellable<'a, T>(
+        lock: &'a Mutex<T>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Option<MutexGuard<'a, T>> {
+        loop {
+            if cancelled() {
+                return None;
+            }
+            match lock.try_lock() {
+                Ok(guard) => return Some(guard),
+                Err(TryLockError::Poisoned(error)) => return Some(error.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
     /// Assigns the process-unique identity on first use.
     fn identity(&self) -> u64 {
         if self.id.load(Ordering::Relaxed) == 0 {
@@ -78,16 +102,23 @@ impl AnalysisSessions {
             .lock()
             .unwrap()
             .retain(|root, _| roots.contains(root));
+        self.indexes
+            .lock()
+            .unwrap()
+            .retain(|root, _| roots.contains(root));
     }
 
     pub(crate) fn clear_projects(&self) {
         self.projects.lock().unwrap().clear();
+        self.indexes.lock().unwrap().clear();
     }
 
     pub(crate) fn invalidate_roots<'a>(&self, roots: impl IntoIterator<Item = &'a PathBuf>) {
         let mut projects = self.projects.lock().unwrap();
+        let mut indexes = self.indexes.lock().unwrap();
         for root in roots {
             projects.remove(root);
+            indexes.remove(root);
         }
     }
 
@@ -100,12 +131,45 @@ impl AnalysisSessions {
             return;
         };
         self.projects.lock().unwrap().remove(&root);
+        self.indexes.lock().unwrap().remove(&root);
+    }
+
+    pub(crate) fn project_index(
+        &self,
+        analysis: &DocumentAnalysis,
+        cancelled: &impl Fn() -> bool,
+    ) -> Option<Arc<ProjectIndex>> {
+        if cancelled() {
+            return None;
+        }
+        let root = analysis.project_root.as_ref()?;
+        let result = Arc::downgrade(&analysis.result);
+        if let Some(cached) = self.indexes.lock().unwrap().get(root)
+            && cached.index.revision == analysis.project_revision
+            && cached.analysis.ptr_eq(&result)
+        {
+            return Some(Arc::clone(&cached.index));
+        }
+        let index = Arc::new(ProjectIndex::from_analysis(analysis)?);
+        if cancelled() {
+            return None;
+        }
+        // Keep one snapshot per project without retaining its full analysis.
+        self.indexes.lock().unwrap().insert(
+            root.clone(),
+            CachedIndex {
+                analysis: result,
+                index: Arc::clone(&index),
+            },
+        );
+        Some(index)
     }
 
     pub(crate) fn current_revision(
         &self,
         uri: &lsp_types::Url,
         docs: &HashMap<lsp_types::Url, Document>,
+        cancelled: &impl Fn() -> bool,
     ) -> Option<u64> {
         let Ok(path) = uri.to_file_path() else {
             return Some(0);
@@ -122,9 +186,7 @@ impl AnalysisSessions {
             })
             .collect::<HashMap<_, _>>();
         let session = self.projects.lock().unwrap().get(&root).cloned()?;
-        let session = session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = Self::lock_cancellable(&session, cancelled)?;
         session
             .inputs_are_current(&overlays)
             .then(|| session.revision())
