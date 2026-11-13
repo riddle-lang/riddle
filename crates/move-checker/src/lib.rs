@@ -373,12 +373,8 @@ impl Analyzer<'_> {
                 return;
             }
         }
-        for (fid, writes) in &mut summaries {
-            let _ = fid;
-            *writes = ParamWrites::default();
-            writes.params.insert(0, None);
-        }
-        self.interior_writes = summaries;
+        // A missing summary means unknown writes for every parameter.
+        self.interior_writes.clear();
     }
 
     /// The `mut` fields one body may write, relative to that function's
@@ -483,15 +479,10 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Marks the caller's parameter holding `input` as an unknown write, but
-    /// only when that place can carry `mut` fields at all — a call through a
-    /// type parameter cannot write fields of `T`.
+    /// Marks the caller's parameter holding `input` as an unknown write.
     fn record_opaque_argument(&self, ctx: &BodyCtx<'_>, input: ExprId, writes: &mut ParamWrites) {
         let place_expr = peel_reference(ctx, input);
-        if self
-            .mut_field_indices(ctx, place_expr)
-            .is_none_or(|fields| fields.is_empty())
-        {
+        if !self.expr_has_interior_mutability(ctx, place_expr) {
             return;
         }
         match self.parameter_place(ctx, place_expr) {
@@ -500,6 +491,98 @@ impl Analyzer<'_> {
             }
             PlaceShape::Other => {}
         }
+    }
+
+    fn expr_has_interior_mutability(&self, ctx: &BodyCtx<'_>, expr: ExprId) -> bool {
+        fn hir_type_has_mut(hir: &HirFile, ty: &HirTypeRef, seen: &mut HashSet<TextRange>) -> bool {
+            match ty {
+                HirTypeRef::Named(path) => {
+                    if !seen.insert(path.range) {
+                        return false;
+                    }
+                    let result = path
+                        .type_args
+                        .iter()
+                        .any(|ty| hir_type_has_mut(hir, ty, seen))
+                        || match hir.type_resolutions.get(&path.range) {
+                            Some(ResolvedName::Struct(id)) => {
+                                hir.item_tree.structs[*id].fields.iter().any(|field| {
+                                    field.is_mut || hir_type_has_mut(hir, &field.ty, seen)
+                                })
+                            }
+                            Some(ResolvedName::Enum(id)) => enum_has_mut(hir, *id, seen),
+                            Some(ResolvedName::TypeAlias(id)) => hir.item_tree.type_aliases[*id]
+                                .ty
+                                .as_ref()
+                                .is_some_and(|ty| hir_type_has_mut(hir, ty, seen)),
+                            _ => false,
+                        };
+                    seen.remove(&path.range);
+                    result
+                }
+                HirTypeRef::Ref(inner, _)
+                | HirTypeRef::Slice(inner)
+                | HirTypeRef::Array(inner, _) => hir_type_has_mut(hir, inner, seen),
+                HirTypeRef::Tuple(fields) => {
+                    fields.iter().any(|ty| hir_type_has_mut(hir, ty, seen))
+                }
+                HirTypeRef::ImplTrait { .. }
+                | HirTypeRef::DynTrait { .. }
+                | HirTypeRef::Unknown
+                | HirTypeRef::Error => true,
+                _ => false,
+            }
+        }
+        fn enum_has_mut(
+            hir: &HirFile,
+            id: hir::item_tree::EnumId,
+            seen: &mut HashSet<TextRange>,
+        ) -> bool {
+            hir.item_tree.enums[id]
+                .variants
+                .iter()
+                .any(|variant| match &variant.kind {
+                    hir::item_tree::HirVariantKind::Unit => false,
+                    hir::item_tree::HirVariantKind::Tuple(fields) => {
+                        fields.iter().any(|ty| hir_type_has_mut(hir, ty, seen))
+                    }
+                    hir::item_tree::HirVariantKind::Struct(fields) => fields
+                        .iter()
+                        .any(|field| hir_type_has_mut(hir, &field.ty, seen)),
+                })
+        }
+        fn type_has_mut(hir: &HirFile, ty: &Type) -> bool {
+            match ty {
+                Type::Struct(id, args) => {
+                    args.iter().any(|ty| type_has_mut(hir, ty))
+                        || hir.item_tree.structs[*id].fields.iter().any(|field| {
+                            field.is_mut || hir_type_has_mut(hir, &field.ty, &mut HashSet::new())
+                        })
+                }
+                Type::Enum(id, args) => {
+                    args.iter().any(|ty| type_has_mut(hir, ty))
+                        || enum_has_mut(hir, *id, &mut HashSet::new())
+                }
+                Type::Ref(inner, _) | Type::Slice(inner) | Type::Array(inner, _) => {
+                    type_has_mut(hir, inner)
+                }
+                Type::Tuple(fields) => fields.iter().any(|ty| type_has_mut(hir, ty)),
+                Type::Param(_)
+                | Type::Unknown
+                | Type::Error
+                | Type::InferVar(_)
+                | Type::DynTrait { .. }
+                | Type::OwnedDynTrait { .. }
+                | Type::Closure { .. }
+                | Type::OpaqueCallable { .. }
+                | Type::OpaqueTrait { .. } => true,
+                _ => false,
+            }
+        }
+        self.type_result
+            .expr_types
+            .get(&(ctx.body_id, expr))
+            .is_none_or(|ty| type_has_mut(self.hir, ty))
     }
 
     /// Maps a path the callee writes on this argument back onto the caller.
@@ -596,28 +679,6 @@ impl Analyzer<'_> {
             }
         }
         None
-    }
-
-    /// Field indices of the `mut` fields of `expr`'s type, or `None` when that
-    /// type is not a struct.
-    fn mut_field_indices(&self, ctx: &BodyCtx<'_>, expr: ExprId) -> Option<Vec<usize>> {
-        let ty = self.type_result.expr_types.get(&(ctx.body_id, expr))?;
-        let ty = match ty {
-            Type::Ref(inner, _) => inner.as_ref(),
-            ty => ty,
-        };
-        let Type::Struct(struct_id, _) = ty else {
-            return None;
-        };
-        Some(
-            self.hir.item_tree.structs[*struct_id]
-                .fields
-                .iter()
-                .enumerate()
-                .filter(|(_, field)| field.is_mut)
-                .map(|(index, _)| index)
-                .collect(),
-        )
     }
 
     fn analyze_all_bodies(&mut self) {
@@ -2334,11 +2395,28 @@ impl Analyzer<'_> {
     /// `r.field = v` with `r: &T` writes through the borrow exactly like an
     /// explicit `*r = v` does. Raw pointer bases are excluded: reaching
     /// through them is governed by the `unsafe` rules instead. A path that
-    /// lands on — or passes through — a `mut` field is writable anyway, which
-    /// is what that declaration is for.
+    /// lands on a `mut` field is writable, but dereferencing a shared reference
+    /// stored in that field starts a new read-only region.
     fn writes_through_shared_reference(&self, ctx: &BodyCtx<'_>, expr_id: ExprId) -> bool {
-        self.reached_through_shared_reference(ctx, expr_id)
-            && !self.path_has_mut_field(ctx, expr_id)
+        let base = match &ctx.body.exprs[expr_id] {
+            Expr::FieldAccess { base, .. } => {
+                if self.field_is_mut(ctx, expr_id) == Some(true) {
+                    return false;
+                }
+                *base
+            }
+            Expr::IndexAccess { base, .. } => *base,
+            Expr::Unary {
+                operand,
+                op: UnaryOp::Deref,
+            } => *operand,
+            _ => return false,
+        };
+        match self.type_result.expr_types.get(&(ctx.body_id, base)) {
+            Some(Type::Ref(_, false)) => true,
+            Some(Type::Ptr { .. }) => false,
+            _ => self.writes_through_shared_reference(ctx, base),
+        }
     }
 
     /// Whether the place `expr_id` names is reached by dereferencing a `&T` at
@@ -2352,13 +2430,13 @@ impl Analyzer<'_> {
                 op: UnaryOp::Deref | UnaryOp::MutRef,
             } => match expr_type(*operand) {
                 Some(Type::Ref(_, false)) => true,
-                Some(Type::Ref(_, true) | Type::Ptr { .. }) => false,
+                Some(Type::Ptr { .. }) => false,
                 _ => self.reached_through_shared_reference(ctx, *operand),
             },
             Expr::FieldAccess { base, .. } | Expr::IndexAccess { base, .. } => {
                 match expr_type(*base) {
                     Some(Type::Ref(_, false)) => true,
-                    Some(Type::Ref(_, true) | Type::Ptr { .. }) => false,
+                    Some(Type::Ptr { .. }) => false,
                     _ => self.reached_through_shared_reference(ctx, *base),
                 }
             }
@@ -2387,26 +2465,31 @@ impl Analyzer<'_> {
     }
 
     /// Whether any field on the path from the root to `expr_id` is declared
-    /// `mut`. A `mut` field hands out mutable access to everything below it,
-    /// and a `mut` field below a plain one is writable on its own account, so
-    /// either position makes the whole path writable.
+    /// `mut`, without crossing another shared reference or raw pointer.
     fn path_has_mut_field(&self, ctx: &BodyCtx<'_>, expr_id: ExprId) -> bool {
         let mut current = expr_id;
         loop {
-            match &ctx.body.exprs[current] {
+            let base = match &ctx.body.exprs[current] {
                 Expr::FieldAccess { base, .. } => {
                     if self.field_is_mut(ctx, current) == Some(true) {
                         return true;
                     }
-                    current = *base;
+                    *base
                 }
-                Expr::IndexAccess { base, .. } => current = *base,
+                Expr::IndexAccess { base, .. } => *base,
                 Expr::Unary {
                     operand,
                     op: UnaryOp::Deref,
-                } => current = *operand,
+                } => *operand,
                 _ => return false,
+            };
+            if matches!(
+                self.type_result.expr_types.get(&(ctx.body_id, base)),
+                Some(Type::Ref(_, false) | Type::Ptr { .. })
+            ) {
+                return false;
             }
+            current = base;
         }
     }
 
@@ -2524,7 +2607,7 @@ impl Analyzer<'_> {
         inputs: &[ExprId],
         modes: &[Option<BorrowKind>],
         fid: Option<FunctionId>,
-    ) -> Vec<AccessPlace> {
+    ) -> Vec<AccessTarget> {
         let summary = fid.and_then(|fid| self.interior_writes.get(&fid));
         let mut places = Vec::new();
         for (index, input) in inputs.iter().enumerate() {
@@ -2532,24 +2615,28 @@ impl Analyzer<'_> {
                 continue;
             }
             let place_expr = peel_reference(ctx, *input);
-            let Some(mut_fields) = self.mut_field_indices(ctx, place_expr) else {
-                continue;
-            };
-            if mut_fields.is_empty() {
-                continue;
-            }
             let written = match summary.map(|summary| summary.params.get(&index)) {
                 Some(Some(None)) | None => WrittenFields::Unknown,
                 Some(Some(Some(paths))) => WrittenFields::Paths(paths),
                 Some(None) => WrittenFields::Nothing,
             };
-            for target in self.access_targets(ctx, place_expr) {
+            if matches!(written, WrittenFields::Unknown)
+                && !self.expr_has_interior_mutability(ctx, place_expr)
+            {
+                continue;
+            }
+            let parents = ctx
+                .expr_origin_value(*input)
+                .origins
+                .iter()
+                .flat_map(|origin| ctx.loan_family(origin.loan))
+                .collect::<HashSet<_>>();
+            for mut target in self.access_targets(ctx, place_expr) {
+                target.parents.extend(&parents);
                 match &written {
                     WrittenFields::Nothing => {}
                     WrittenFields::Unknown => {
-                        for field in &mut_fields {
-                            places.push(target.place.clone().field(*field));
-                        }
+                        places.push(target);
                     }
                     WrittenFields::Paths(paths) => {
                         for path in *paths {
@@ -2557,7 +2644,10 @@ impl Analyzer<'_> {
                             for step in path {
                                 place = place.field(*step);
                             }
-                            places.push(place);
+                            places.push(AccessTarget {
+                                place,
+                                parents: target.parents.clone(),
+                            });
                         }
                     }
                 }
@@ -2754,6 +2844,7 @@ impl Analyzer<'_> {
         span: Option<TextRange>,
     ) -> OriginValue {
         let mut prepared = Vec::with_capacity(inputs.len());
+        let mut call_scoped_loans = HashSet::new();
         for (index, input) in inputs.iter().enumerate() {
             let Some(kind) = modes.get(index).copied().flatten() else {
                 prepared.push(ctx.expr_origin_value(*input));
@@ -2808,6 +2899,13 @@ impl Analyzer<'_> {
                     loan,
                 });
             }
+            let place = peel_reference(ctx, *input);
+            if kind == BorrowKind::Mutable
+                && self.reached_through_shared_reference(ctx, place)
+                && self.path_has_mut_field(ctx, place)
+            {
+                call_scoped_loans.extend(origins.iter().map(|origin| origin.loan));
+            }
             prepared.push(OriginValue::from_origins(origins));
         }
 
@@ -2816,12 +2914,12 @@ impl Analyzer<'_> {
         // call whose write would invalidate a live borrow *into* one of those
         // fields is all that is needed — the write lasts only for the call, so
         // no loan outlives this check.
-        for path in self.interior_write_places(ctx, inputs, modes, fid) {
+        for target in self.interior_write_places(ctx, inputs, modes, fid) {
             self.borrow_conflicts_named_ext(
                 ctx,
-                &path,
+                &target.place,
                 BorrowKind::Mutable,
-                &HashSet::new(),
+                &target.parents,
                 span,
                 &Self::expr_name(ctx, call),
                 false,
@@ -2872,6 +2970,22 @@ impl Analyzer<'_> {
             .map(|origin| origin.loan)
             .collect::<HashSet<_>>();
         retained.extend(stored_loans);
+        if !call_scoped_loans.is_empty()
+            && (storage_summary
+                .as_ref()
+                .is_none_or(|summary| summary.opaque_stores)
+                || retained.iter().any(|loan| {
+                    ctx.loan_family(*loan)
+                        .iter()
+                        .any(|loan| call_scoped_loans.contains(loan))
+                }))
+        {
+            self.diag(
+                "borrow of a `mut` field through a shared reference cannot escape its call".into(),
+                span,
+                "E0309",
+            );
+        }
         for (index, value) in prepared.iter().enumerate() {
             if modes.get(index).copied().flatten().is_none() {
                 continue;
@@ -2928,6 +3042,7 @@ impl Analyzer<'_> {
                 opaque: store.opaque,
                 fields: Vec::new(),
                 stores: Vec::new(),
+                opaque_stores: false,
             };
             let source =
                 self.instantiate_call_summary(ctx, &source_summary, prepared, input_exprs, span);
@@ -3026,6 +3141,10 @@ impl Analyzer<'_> {
             let refined = self.refine_summary_input(ctx, source, input_exprs);
             let (effective, excluded) = match refined {
                 Some(refined) => {
+                    if source.kind == FlowKind::Inherit {
+                        result.merge(refined);
+                        continue;
+                    }
                     // A refined mapping routes through the receiver's stored
                     // loans while the call's own receiver loan exists
                     // alongside it: exclude that loan family too, or the two
@@ -3037,7 +3156,27 @@ impl Analyzer<'_> {
                         .collect::<HashSet<_>>();
                     (refined, excluded)
                 }
-                None => (input.clone(), HashSet::new()),
+                None => {
+                    let mut input = input.clone();
+                    // Keep the returned subplace: an enclosing receiver loan
+                    // alone would allow replacing a `mut` field under it.
+                    if !source.behind_reference {
+                        input.origins = input
+                            .origins
+                            .into_iter()
+                            .map(|mut origin| {
+                                for projection in &source.path {
+                                    origin.place = match projection {
+                                        FlowProjection::Field(index) => origin.place.field(*index),
+                                        FlowProjection::Index(index) => origin.place.index(*index),
+                                    };
+                                }
+                                origin
+                            })
+                            .collect();
+                    }
+                    (input, HashSet::new())
+                }
             };
             result.merge(self.map_summary_input(
                 ctx,
@@ -3080,8 +3219,7 @@ impl Analyzer<'_> {
     /// reference carries that stored loan and the call's own `&mut self`
     /// receiver loan can expire. Returns `None` when the input's stored value
     /// has no structure for the path (an owned receiver, say): the return
-    /// then flows through the call's own receiver borrow, the historical
-    /// whole-input mapping.
+    /// then projects the call's own receiver borrow instead.
     fn refine_summary_input(
         &self,
         ctx: &BodyCtx<'_>,
@@ -3132,15 +3270,18 @@ impl Analyzer<'_> {
             .origins
             .iter()
             .filter_map(|origin| {
-                if source.kind == FlowKind::Inherit {
-                    return Some(origin.clone());
-                }
                 let key = (source.clone(), origin.loan);
                 if let Some(mapped) = mapped.get(&key) {
                     return mapped.clone();
                 }
                 let kind = BorrowKind::from_flow(source.kind, origin.kind);
-                if kind == origin.kind {
+                if kind == origin.kind
+                    && (source.behind_reference
+                        || ctx
+                            .loans
+                            .get(&origin.loan)
+                            .is_some_and(|loan| loan.place == origin.place))
+                {
                     mapped.insert(key, Some(origin.clone()));
                     return Some(origin.clone());
                 }
@@ -3316,6 +3457,7 @@ impl Analyzer<'_> {
                 // conflicts, because the write can move what it points at.
                 && !(attempted_interior_write
                     && loan.kind == BorrowKind::Shared
+                    && loan.place.projections.len() < MAX_PLACE_PROJECTIONS
                     && access_place_encloses(&loan.place, place)))
             .then(|| loan.clone())
         });

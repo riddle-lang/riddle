@@ -238,6 +238,45 @@ fn document_analysis_can_be_cancelled_before_work_starts() {
 }
 
 #[test]
+fn diagnostics_cancel_inside_a_single_document_without_caching_partial_results() {
+    let root = temp_root("diagnostics-mid-check-cancel");
+    write_workspace_project(&root, "cancel_check");
+    let project_uri = lsp_types::Url::from_file_path(root.join("src/main.rid")).unwrap();
+    let standalone_uri = lsp_types::Url::parse("untitled:mid-check-cancel.rid").unwrap();
+    let source = "fun main() { let value: i32 = true; }";
+    fs::write(root.join("src/main.rid"), source).unwrap();
+    for uri in [standalone_uri, project_uri] {
+        let docs = HashMap::from([(uri.clone(), Document::new(source, Some(1)))]);
+        let polls = Cell::new(0);
+        let mut sessions = DiagnosticSessions::default();
+        let options = CompileOptions {
+            use_std: false,
+            ..Default::default()
+        };
+        let cancelled =
+            collect_workspace_diagnostics_cancellable(&docs, options, &mut sessions, || {
+                polls.set(polls.get() + 1);
+                polls.get() > 2
+            });
+        assert!(
+            cancelled.is_none(),
+            "diagnostics ignored cancellation for {uri}"
+        );
+        assert!(
+            polls.get() > 2,
+            "the checker never polled cancellation for {uri}"
+        );
+        let completed = collect_workspace_diagnostics_with_sessions(&docs, options, &mut sessions);
+        assert!(
+            completed
+                .iter()
+                .any(|entry| entry.uri == uri && !entry.diagnostics.is_empty())
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn workspace_sessions_observe_project_disk_edits() {
     let root = temp_root("project-session-reuse");
     fs::create_dir_all(root.join("src")).unwrap();

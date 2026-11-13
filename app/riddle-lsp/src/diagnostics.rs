@@ -274,8 +274,13 @@ pub fn collect_workspace_diagnostics_cancellable<S: BuildHasher>(
             continue;
         };
         live_standalone.insert(uri.clone());
-        let diagnostics =
-            standalone_diagnostics(&uri, document, options, sessions.standalone_session(&uri));
+        let diagnostics = standalone_diagnostics(
+            &uri,
+            document,
+            options,
+            sessions.standalone_session(&uri),
+            &cancelled,
+        )?;
         by_uri.entry(uri.clone()).or_default().extend(diagnostics);
     }
 
@@ -297,8 +302,10 @@ pub fn collect_workspace_diagnostics_cancellable<S: BuildHasher>(
             options,
             sessions.projects.entry(root.clone()).or_default(),
             &analysis_sessions,
+            &cancelled,
         ) {
-            Ok(cached) => cached,
+            Ok(Some(cached)) => cached,
+            Ok(None) => return None,
             Err(error) => {
                 let manifest = root.join("Clue.toml");
                 let uri = Url::from_file_path(&manifest)
@@ -342,8 +349,13 @@ pub fn collect_workspace_diagnostics_cancellable<S: BuildHasher>(
                 continue;
             }
             live_standalone.insert(uri.clone());
-            let diagnostics =
-                standalone_diagnostics(&uri, document, options, sessions.standalone_session(&uri));
+            let diagnostics = standalone_diagnostics(
+                &uri,
+                document,
+                options,
+                sessions.standalone_session(&uri),
+                &cancelled,
+            )?;
             by_uri.entry(uri.clone()).or_default().extend(diagnostics);
         }
     }
@@ -432,15 +444,19 @@ fn standalone_diagnostics(
     document: &Document,
     options: CompileOptions,
     session: &mut StandaloneDiagnosticSession,
-) -> Vec<Diagnostic> {
+    cancelled: &impl Fn() -> bool,
+) -> Option<Vec<Diagnostic>> {
     if let Some(cached) = &session.cached
         && cached.options == options
         && cached.source == document.text
     {
-        return cached.diagnostics.clone();
+        return Some(cached.diagnostics.clone());
     }
 
-    let result = session.checker.check_with_options(&document.text, options);
+    let result =
+        session
+            .checker
+            .check_with_options_cancellable(&document.text, options, cancelled)?;
     session.checks += 1;
     if std::env::var_os("RIDDLEC_PHASE_TIMING").is_some() {
         let name = uri.as_str().rsplit('/').next().unwrap_or_default();
@@ -457,7 +473,7 @@ fn standalone_diagnostics(
         source: document.text.clone(),
         diagnostics: diagnostics.clone(),
     });
-    diagnostics
+    Some(diagnostics)
 }
 
 fn project_diagnostics(
@@ -466,23 +482,33 @@ fn project_diagnostics(
     options: CompileOptions,
     session: &mut ProjectDiagnosticSession,
     analysis_sessions: &AnalysisSessions,
-) -> Result<ProjectDiagnostics, String> {
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<ProjectDiagnostics>, String> {
     let checker = analysis_sessions.project(root);
     let mut checker = checker
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let analysis = clue::check_project_with_session(root, overlays, options, &mut checker)
-        .map_err(|error| error.to_string())?;
+    let analysis = clue::check_project_with_session_cancellable(
+        root,
+        overlays,
+        options,
+        &mut checker,
+        cancelled,
+    )
+    .map_err(|error| error.to_string())?;
+    let Some(analysis) = analysis else {
+        return Ok(None);
+    };
     let revision = checker.revision();
     drop(checker);
     if let Some(cached) = &session.cached
         && cached.options == options
         && cached.revision == revision
     {
-        return Ok(ProjectDiagnostics {
+        return Ok(Some(ProjectDiagnostics {
             by_uri: cached.diagnostics.clone(),
             files: cached.files.clone(),
-        });
+        }));
     }
     let files = analysis
         .source
@@ -497,10 +523,10 @@ fn project_diagnostics(
         files: files.clone(),
         diagnostics: diagnostics.clone(),
     });
-    Ok(ProjectDiagnostics {
+    Ok(Some(ProjectDiagnostics {
         by_uri: diagnostics,
         files,
-    })
+    }))
 }
 
 #[cfg(feature = "test")]

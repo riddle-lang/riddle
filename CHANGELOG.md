@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Soundness checks now confine mutable borrows of interior-mutable fields to the call that creates them, including implicit receivers, returned references, stored references and indirect callbacks reached through forwarding functions. A `mut` field no longer grants write access through a shared reference stored inside it, and shared access to a container cannot expose its stored mutable references for writing. Returned borrows retain their field paths, so replacing a `String` through a shared receiver rejects a live view into its buffer instead of freeing bytes the view still reads. If interior-write analysis reaches its iteration limit, it assumes unknown writes for every parameter. Regression tests cover these failures and preserve disjoint writes and independently stored references.
+
+- LSP semantic-token cache validation and watched-file invalidation now wait for analysis locks on the blocking pool, so overlapping completion, highlighting and diagnostics do not block the request driver. Semantic tokens retain the revision of the analysis that produced them and invalidate after watched-file changes even when a replacement session reuses an old revision number. Standalone and project diagnostics now pass cancellation into the compiler, stopping superseded checks before they hold up later completions. Regression tests cover contended locks, cancellation, cache invalidation and concurrent stdio requests.
+
 ### Added
 
 - **`mut` struct fields:** a field declared `mut` (after the optional visibility, `pub mut hits: i32`) stays writable through a shared reference to the containing value, which is what lets a `&self` method keep state:

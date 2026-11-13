@@ -1563,13 +1563,52 @@ try {
     params: { textDocument: { uri: bareUri } },
   });
 
+  // Editors interleave completion, highlighting and diagnostics while edits
+  // supersede background checks; every response must arrive with the expected member.
+  const concurrentRoot = join(smokeRoot, 'concurrent');
+  mkdirSync(join(concurrentRoot, 'src'), { recursive: true });
+  writeFileSync(join(concurrentRoot, 'Clue.toml'), '[package]\nname = "concurrent"\n');
+  const concurrentSource = 'struct Value { count: i32 }\nfun main() { let value = Value { count: 1 }; value.c }\n';
+  const concurrentPath = join(concurrentRoot, 'src', 'main.rid');
+  writeFileSync(concurrentPath, concurrentSource);
+  const concurrentUri = pathToFileURL(concurrentPath).href;
+  send({
+    jsonrpc: '2.0', method: 'textDocument/didOpen',
+    params: { textDocument: { uri: concurrentUri, languageId: 'riddle', version: 1, text: concurrentSource } },
+  });
+  const concurrentStarted = Date.now();
+  for (let version = 2; version <= 9; version++) {
+    const text = concurrentSource.replace('value.c }', version % 2 ? 'value.co }' : 'value.c }');
+    send({
+      jsonrpc: '2.0', method: 'textDocument/didChange',
+      params: { textDocument: { uri: concurrentUri, version }, contentChanges: [{ text }] },
+    });
+    const position = { line: 1, character: text.split('\n')[1].indexOf('value.c') + (version % 2 ? 8 : 7) };
+    const requests = [
+      ['textDocument/completion', { textDocument: { uri: concurrentUri }, position }],
+      ['textDocument/semanticTokens/full', { textDocument: { uri: concurrentUri } }],
+      ['textDocument/diagnostic', { textDocument: { uri: concurrentUri } }],
+      ['textDocument/documentSymbol', { textDocument: { uri: concurrentUri } }],
+    ].map(([method, params], index) => {
+      const id = 200 + version * 4 + index;
+      send({ jsonrpc: '2.0', id, method, params });
+      return read((message) => message.id === id, 20_000);
+    });
+    const responses = await Promise.all(requests);
+    for (const response of responses) assert.equal(response.error, undefined, JSON.stringify(response));
+    const items = Array.isArray(responses[0].result) ? responses[0].result : responses[0].result?.items;
+    assert(items?.some((item) => item.label === 'count'), 'concurrent completion lost the member');
+  }
+  send({ jsonrpc: '2.0', method: 'textDocument/didClose', params: { textDocument: { uri: concurrentUri } } });
+  const concurrentMs = Date.now() - concurrentStarted;
+
   send({ jsonrpc: '2.0', id: 10, method: 'shutdown' });
   const shutdown = await read((message) => message.id === 10);
   assert.equal(shutdown.error, undefined);
   assert.equal(shutdown.result, null);
   send({ jsonrpc: '2.0', method: 'exit' });
   console.log(
-    `riddle-lsp stdio handshake passed (first member ${memberCompletionMs.toFixed(1)} ms, steady member ${steadyCompletionMs.toFixed(1)} ms, general ${generalCompletionMs.toFixed(1)} ms, bare buffer ${bareCompletionMs} ms / ${bareItems.length} items)`,
+    `riddle-lsp stdio handshake passed (first member ${memberCompletionMs.toFixed(1)} ms, steady member ${steadyCompletionMs.toFixed(1)} ms, general ${generalCompletionMs.toFixed(1)} ms, bare buffer ${bareCompletionMs} ms / ${bareItems.length} items, concurrent requests ${concurrentMs} ms)`,
   );
 } finally {
   server.stdin.end();

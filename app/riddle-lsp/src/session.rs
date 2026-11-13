@@ -27,10 +27,7 @@ fn trace_session(event: &str, key: &str) {
 pub struct AnalysisSessions {
     standalone: Mutex<HashMap<lsp_types::Url, Arc<Mutex<CheckSession>>>>,
     projects: Mutex<HashMap<PathBuf, Arc<Mutex<clue::ProjectSession>>>>,
-    /// Process-unique identity, so a trace can tell which of the server's
-    /// several session sets a request landed on. The server builds one set for
-    /// analysis and one for completion, and only a trace can show which one a
-    /// given request used.
+    /// Process-unique identity of the shared session set in latency traces.
     id: AtomicU64,
 }
 
@@ -131,25 +128,5 @@ impl AnalysisSessions {
         session
             .inputs_are_current(&overlays)
             .then(|| session.revision())
-    }
-
-    pub(crate) fn revision(&self, uri: &lsp_types::Url) -> u64 {
-        let Some(root) = uri
-            .to_file_path()
-            .ok()
-            .and_then(|path| clue::find_project_root(&path))
-        else {
-            return 0;
-        };
-        self.projects
-            .lock()
-            .unwrap()
-            .get(&root)
-            .map_or(0, |session| {
-                session
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .revision()
-            })
     }
 }

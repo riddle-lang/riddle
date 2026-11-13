@@ -162,8 +162,13 @@ pub fn semantic_tokens_for_document<S: BuildHasher>(
     options: CompileOptions,
     sessions: &AnalysisSessions,
 ) -> std::result::Result<SemanticTokens, String> {
-    semantic_tokens_for_document_cancellable(uri, docs, options, sessions, &|| false)
-        .map(|tokens| tokens.expect("non-cancellable analysis cannot be cancelled"))
+    semantic_tokens_for_document_cancellable(uri, docs, options, sessions, &|| false).map(
+        |tokens| {
+            tokens
+                .expect("non-cancellable analysis cannot be cancelled")
+                .0
+        },
+    )
 }
 
 pub fn semantic_tokens_for_document_cancellable<S: BuildHasher>(
@@ -172,7 +177,7 @@ pub fn semantic_tokens_for_document_cancellable<S: BuildHasher>(
     options: CompileOptions,
     sessions: &AnalysisSessions,
     cancelled: &impl Fn() -> bool,
-) -> std::result::Result<Option<SemanticTokens>, String> {
+) -> std::result::Result<Option<(SemanticTokens, u64)>, String> {
     let document = docs
         .get(uri)
         .ok_or_else(|| "document is not open".to_string())?;
@@ -187,10 +192,9 @@ pub fn semantic_tokens_for_document_cancellable<S: BuildHasher>(
     else {
         return Ok(None);
     };
-    Ok(Some(semantic_tokens_from_analysis(
-        &document.text,
-        &analysis,
-        is_standard_library_uri(uri),
+    Ok(Some((
+        semantic_tokens_from_analysis(&document.text, &analysis, is_standard_library_uri(uri)),
+        analysis.project_revision,
     )))
 }
 

@@ -11,6 +11,40 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[test]
+fn a_string_view_from_a_mut_field_prevents_freeing_its_buffer() {
+    let result = compile(
+        r#"
+        struct Holder { mut text: String }
+        impl Holder {
+            fun view(&self) -> &str { self.text.as_str() }
+            fun replace(&self) { self.text = String::from("replacement"); }
+        }
+        fun main() {
+            let holder = Holder { text: String::from("original") };
+            let held = holder.view();
+            holder.replace();
+            println!("{}", held);
+        }
+        "#,
+    );
+    assert!(result.parse_errors.is_empty(), "{:?}", result.parse_errors);
+    assert!(
+        result.type_result.diagnostics.is_empty(),
+        "{:?}",
+        result.type_result.diagnostics
+    );
+    assert!(
+        result
+            .analysis_diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "E0300"),
+        "{:?}",
+        result.analysis_diagnostics,
+    );
+    assert!(result.mir_module.is_none());
+}
+
 fn text_size(value: usize) -> rowan::TextSize {
     rowan::TextSize::from(u32::try_from(value).expect("test offset should fit in u32"))
 }

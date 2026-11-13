@@ -48,6 +48,8 @@ pub struct FunctionSummary {
     pub(crate) opaque: bool,
     pub(crate) fields: Vec<Self>,
     pub(crate) stores: Vec<StoredReference>,
+    /// An indirect call may retain references without a known storage target.
+    pub(crate) opaque_stores: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,6 +397,7 @@ impl FunctionSummary {
             opaque: false,
             fields: Vec::new(),
             stores: Vec::new(),
+            opaque_stores: false,
         }
     }
 
@@ -416,6 +419,7 @@ impl FunctionSummary {
         }
         self.origins.extend(other.origins);
         self.opaque |= other.opaque;
+        self.opaque_stores |= other.opaque_stores;
         for store in other.stores {
             if !self.stores.contains(&store) {
                 self.stores.push(store);
@@ -521,6 +525,7 @@ impl FunctionSummary {
             opaque: self.opaque,
             fields: Vec::new(),
             stores: Vec::new(),
+            opaque_stores: false,
         }
     }
 
@@ -537,6 +542,7 @@ impl FunctionSummary {
             opaque: self.opaque,
             fields: Vec::new(),
             stores: Vec::new(),
+            opaque_stores: false,
         }
     }
 
@@ -548,7 +554,11 @@ impl FunctionSummary {
     }
 
     fn is_empty(&self) -> bool {
-        self.origins.is_empty() && !self.opaque && self.fields.is_empty() && self.stores.is_empty()
+        self.origins.is_empty()
+            && !self.opaque
+            && self.fields.is_empty()
+            && self.stores.is_empty()
+            && !self.opaque_stores
     }
 }
 
@@ -566,6 +576,7 @@ struct SummaryAnalyzer<'a> {
     locals: HashMap<PatternBindingId, FlowValue>,
     returned: FlowValue,
     stores: Vec<StoredReference>,
+    opaque_stores: bool,
     /// 每层循环收集带值 break 的 provenance；while/for 压入空帧后丢弃。
     loop_break_values: Vec<Vec<FlowValue>>,
 }
@@ -588,6 +599,7 @@ impl<'a> SummaryAnalyzer<'a> {
             locals: HashMap::new(),
             returned: FlowValue::default(),
             stores: Vec::new(),
+            opaque_stores: false,
             loop_break_values: Vec::new(),
         }
     }
@@ -610,6 +622,7 @@ impl<'a> SummaryAnalyzer<'a> {
             opaque: self.returned.opaque,
             fields: self.returned.fields,
             stores: self.stores,
+            opaque_stores: self.opaque_stores,
         }
     }
 
@@ -1000,6 +1013,20 @@ impl<'a> SummaryAnalyzer<'a> {
             return instantiate_summary(&summary, &inputs);
         }
 
+        let storage_summary = trait_call_info
+            .as_ref()
+            .and_then(|(_, trait_id, method)| self.joined_trait_summary(*trait_id, method));
+        if let Some(summary) = &storage_summary {
+            self.propagate_stores(summary, &inputs);
+        } else if args.iter().chain(std::iter::once(&callee)).any(|expr| {
+            self.type_result
+                .expr_types
+                .get(&(self.body_id, *expr))
+                .is_some_and(|ty| type_may_carry_reference(self.hir, ty))
+        }) {
+            self.opaque_stores = true;
+        }
+
         // Generic-bound trait dispatch on a `#[flow = "behind_reference"]`
         // contracted method: the returned references provably live behind
         // the receiver's stored references (verified against every impl
@@ -1017,11 +1044,6 @@ impl<'a> SummaryAnalyzer<'a> {
             && trait_method_contracted(self.hir, trait_call.trait_id, &trait_call.method)
             && self.expr_may_carry_provenance(call)
         {
-            if let Some(summary) =
-                self.joined_trait_summary(trait_call.trait_id, &trait_call.method)
-            {
-                self.propagate_stores(&summary, &inputs);
-            }
             let mut result = callee_value;
             result.merge(merge_values(inputs));
             return result.with_behind_reference();
@@ -1038,11 +1060,6 @@ impl<'a> SummaryAnalyzer<'a> {
         } else {
             callee_value
         };
-        if let Some((_, trait_id, method)) = trait_call_info
-            && let Some(summary) = self.joined_trait_summary(trait_id, &method)
-        {
-            self.propagate_stores(&summary, &inputs);
-        }
         result.merge(merge_values(inputs));
         if dyn_call {
             result.opaque = true;
@@ -1081,6 +1098,7 @@ impl<'a> SummaryAnalyzer<'a> {
     }
 
     fn propagate_stores(&mut self, summary: &FunctionSummary, inputs: &[FlowValue]) {
+        self.opaque_stores |= summary.opaque_stores;
         for store in &summary.stores {
             let Some(target) = inputs.get(store.target_param) else {
                 continue;
@@ -1090,6 +1108,7 @@ impl<'a> SummaryAnalyzer<'a> {
                 opaque: store.opaque,
                 fields: Vec::new(),
                 stores: Vec::new(),
+                opaque_stores: false,
             };
             let source = instantiate_summary(&source_summary, inputs);
             if source.origins.is_empty() && !source.opaque {

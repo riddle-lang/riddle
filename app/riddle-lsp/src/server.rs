@@ -92,6 +92,9 @@ use crate::{
     workspace::WorkspaceState,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub struct Backend {
     client: Client,
     docs: Arc<Mutex<HashMap<lsp_types::Url, Document>>>,
@@ -239,6 +242,7 @@ enum ChangeOutcome {
 #[derive(Clone)]
 struct CachedSemanticTokens {
     text: String,
+    analysis_revision: u64,
     project_revision: u64,
     tokens: SemanticTokens,
 }
@@ -615,7 +619,6 @@ impl LanguageServer for Backend {
         self.analysis_revisions.remove(&uri);
         self.completion_revisions.remove(&uri);
         self.sessions.retain_open(&open_docs);
-        self.sessions.retain_open(&open_docs);
         self.schedule_diagnostics();
         self.schedule_document_indexing(&uri);
     }
@@ -969,25 +972,32 @@ impl LanguageServer for Backend {
                 data: Vec::new(),
             })));
         };
-        let project_revision = self.sessions.current_revision(&uri, &docs);
-        if let Some(cached) = self
-            .semantic_tokens
-            .lock()
-            .unwrap()
-            .get(&uri)
-            .filter(|cached| {
-                cached.text == text && project_revision == Some(cached.project_revision)
-            })
-        {
-            return Ok(Some(SemanticTokensResult::Tokens(cached.tokens.clone())));
-        }
-
         let compile_options = self.compile_options;
         let sessions = Arc::clone(&self.sessions);
+        let cached_tokens = Arc::clone(&self.semantic_tokens);
         let analysis_revisions = Arc::clone(&self.analysis_revisions);
         let analysis_uri = uri.clone();
         let analyzed = tokio::task::spawn_blocking(move || {
             let cancelled = || !analysis_revisions.is_current(&analysis_uri, analysis_revision);
+            // Cache validation can wait for completion's project lock and read disk.
+            let project_revision = sessions.current_revision(&analysis_uri, &docs);
+            if cancelled() {
+                return Ok(None);
+            }
+            if let Some(cached) =
+                cached_tokens
+                    .lock()
+                    .unwrap()
+                    .get(&analysis_uri)
+                    .filter(|cached| {
+                        docs.get(&analysis_uri)
+                            .is_some_and(|doc| doc.text == cached.text)
+                            && cached.analysis_revision == analysis_revision
+                            && project_revision == Some(cached.project_revision)
+                    })
+            {
+                return Ok(Some((cached.tokens.clone(), cached.project_revision)));
+            }
             semantic_tokens_for_document_cancellable(
                 &analysis_uri,
                 &docs,
@@ -998,7 +1008,7 @@ impl LanguageServer for Backend {
         })
         .await
         .map_err(|_| tower_lsp::jsonrpc::Error::internal_error())?;
-        let mut tokens = match analyzed {
+        let (mut tokens, project_revision) = match analyzed {
             Ok(Some(tokens)) => tokens,
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -1011,19 +1021,22 @@ impl LanguageServer for Backend {
                 return Err(tower_lsp::jsonrpc::Error::internal_error());
             }
         };
+        if !self.analysis_is_current(&uri, &text, analysis_revision) {
+            return Ok(None);
+        }
+        if tokens.result_id.is_some() {
+            return Ok(Some(SemanticTokensResult::Tokens(tokens)));
+        }
         tokens.result_id = Some(
             self.semantic_token_revision
                 .fetch_add(1, Ordering::SeqCst)
                 .to_string(),
         );
-        let project_revision = self.sessions.revision(&uri);
-        if !self.analysis_is_current(&uri, &text, analysis_revision) {
-            return Ok(None);
-        }
         self.semantic_tokens.lock().unwrap().insert(
             uri,
             CachedSemanticTokens {
                 text,
+                analysis_revision,
                 project_revision,
                 tokens: tokens.clone(),
             },
@@ -1834,34 +1847,47 @@ impl LanguageServer for Backend {
                 bump_related_revisions(&self.analysis_revisions, &docs, &change.uri);
             }
         }
+        self.diagnostic_revision.fetch_add(1, Ordering::SeqCst);
         if reset_all {
-            // A manifest change invalidates the cached diagnostics results, but
-            // not the incremental checkers behind them: those are keyed on the
-            // inputs they were built from and revalidate themselves. Dropping
-            // them here forced a full re-type-check of the standard library on
-            // the next keystroke.
-            self.diagnostic_sessions.lock().unwrap().invalidate_caches();
             self.sessions.clear_projects();
-            self.sessions.clear_projects();
-            if let Err(error) = self.workspace.set_roots(self.workspace.roots()) {
-                self.client
-                    .log_message(
-                        MessageType::WARNING,
-                        format!("failed to refresh workspace projects: {error}"),
-                    )
-                    .await;
-            }
         } else {
             for change in &params.changes {
-                self.diagnostic_sessions
-                    .lock()
-                    .unwrap()
-                    .invalidate_project(&change.uri);
-                self.sessions.invalidate_project(&change.uri);
                 self.sessions.invalidate_project(&change.uri);
             }
             self.sessions.invalidate_roots(&invalidated);
-            self.sessions.invalidate_roots(&invalidated);
+        }
+        let diagnostic_sessions = Arc::clone(&self.diagnostic_sessions);
+        let changes = params.changes;
+        let invalidation = tokio::task::spawn_blocking(move || {
+            if reset_all {
+                // Keep standalone checkers; only their cached diagnostics are stale.
+                diagnostic_sessions.lock().unwrap().invalidate_caches();
+            } else {
+                for change in &changes {
+                    diagnostic_sessions
+                        .lock()
+                        .unwrap()
+                        .invalidate_project(&change.uri);
+                }
+            }
+        })
+        .await;
+        if let Err(error) = invalidation {
+            self.client
+                .log_message(
+                    MessageType::ERROR,
+                    format!("failed to invalidate analysis sessions: {error}"),
+                )
+                .await;
+            return;
+        }
+        if reset_all && let Err(error) = self.workspace.set_roots(self.workspace.roots()) {
+            self.client
+                .log_message(
+                    MessageType::WARNING,
+                    format!("failed to refresh workspace projects: {error}"),
+                )
+                .await;
         }
         self.schedule_diagnostics();
         if reset_all {

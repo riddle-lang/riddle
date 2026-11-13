@@ -1,6 +1,263 @@
 use crate::analyze;
 
 #[test]
+fn a_call_cannot_return_a_mut_field_temporary_borrow() {
+    let result = analyze(
+        r"
+        struct Counter { mut hits: i32 }
+        fun identity(value: &mut i32) -> &mut i32 { value }
+        fun leak(counter: &Counter) -> &mut i32 {
+            identity(&mut counter.hits)
+        }
+        ",
+    );
+    assert_has_code(&result, "E0309");
+}
+
+#[test]
+fn a_call_cannot_store_a_mut_field_temporary_borrow() {
+    let result = analyze(
+        r"
+        struct Counter { mut hits: i32 }
+        fun store(slot: &mut &mut i32, value: &mut i32) { *slot = value; }
+        fun leak(counter: &Counter, slot: &mut &mut i32) {
+            store(slot, &mut counter.hits);
+        }
+        ",
+    );
+    assert_has_code(&result, "E0309");
+}
+
+#[test]
+fn an_unknown_callback_cannot_retain_a_mut_field_temporary_borrow() {
+    for invocation in [
+        "callback(&mut counter.hits)",
+        "forward(callback, &mut counter.hits)",
+    ] {
+        let result = analyze(&format!(
+            r"
+            struct Counter {{ mut hits: i32 }}
+            fun forward(callback: &dyn Fn(&mut i32) -> (), value: &mut i32) {{
+                callback(value);
+            }}
+            fun leak(callback: &dyn Fn(&mut i32) -> (), counter: &Counter) {{
+                {invocation};
+            }}
+            "
+        ));
+        assert_has_code(&result, "E0309");
+    }
+}
+
+#[test]
+fn an_indirect_borrow_into_a_mut_field_blocks_replacement() {
+    let result = analyze(
+        r"
+        struct Inner { value: i32 }
+        struct Holder { mut inner: Inner }
+        impl Holder {
+            fun get(&self) -> &i32 { &self.inner.value }
+            fun replace(&self) { self.inner = Inner { value: 7 }; }
+        }
+        fun f() {
+            let holder = Holder { inner: Inner { value: 0 } };
+            let held = holder.get();
+            holder.replace();
+            let _ = *held;
+        }
+        ",
+    );
+    assert_has_code(&result, "E0300");
+}
+
+#[test]
+fn an_indirect_borrow_into_a_mut_field_allows_disjoint_writes() {
+    is_clean(
+        r"
+        struct Inner { value: i32 }
+        struct Holder { mut left: Inner, mut right: Inner }
+        impl Holder {
+            fun get(&self) -> &i32 { &self.left.value }
+            fun replace(&self) { self.right = Inner { value: 7 }; }
+        }
+        fun forward(holder: &Holder) -> &i32 { holder.get() }
+        fun f() {
+            let holder = Holder { left: Inner { value: 0 }, right: Inner { value: 1 } };
+            let held = forward(&holder);
+            holder.replace();
+            let _ = *held;
+        }
+        ",
+    );
+}
+
+#[test]
+fn a_mut_field_method_can_return_an_independently_stored_reference() {
+    is_clean(
+        r"
+        struct Buffer { reference: &i32 }
+        impl Buffer { fun get(&mut self) -> &i32 { self.reference } }
+        struct Holder { mut buffer: Buffer }
+        fun f(holder: &Holder) -> &i32 { holder.buffer.get() }
+        ",
+    );
+}
+
+#[test]
+fn a_method_cannot_return_a_mut_field_temporary_borrow() {
+    let result = analyze(
+        r"
+        struct Buffer { value: i32 }
+        impl Buffer {
+            fun get(&mut self) -> &mut i32 { &mut self.value }
+        }
+        struct Holder { mut buffer: Buffer }
+        fun leak(holder: &Holder) -> &mut i32 {
+            holder.buffer.get()
+        }
+        ",
+    );
+    assert_has_code(&result, "E0309");
+}
+
+#[test]
+fn a_mut_field_does_not_make_its_shared_referent_writable() {
+    let result = analyze(
+        r"
+        struct Value { plain: i32 }
+        struct Holder { mut reference: &Value }
+        fun write(holder: &Holder) {
+            holder.reference.plain = 7;
+        }
+        ",
+    );
+    assert_has_code(&result, "E0309");
+}
+
+#[test]
+fn a_shared_container_does_not_allow_writing_through_its_mutable_reference() {
+    let result = analyze(
+        r"
+        struct Value { plain: i32 }
+        struct Holder { reference: &mut Value }
+        fun write(holder: &Holder) {
+            holder.reference.plain = 7;
+        }
+        ",
+    );
+    assert_has_code(&result, "E0309");
+}
+
+#[test]
+fn a_shared_reference_inside_a_mut_field_keeps_its_access_rules() {
+    for operation in [
+        "holder.reference[0] = 1;",
+        "take(&mut holder.reference[0]);",
+    ] {
+        let result = analyze(&format!(
+            r"
+            struct Holder {{ mut reference: &[i32; 1] }}
+            fun take(value: &mut i32) {{ *value = 1; }}
+            fun f(holder: &mut Holder) {{ {operation} }}
+            "
+        ));
+        assert_has_code(&result, "E0309");
+    }
+}
+
+#[test]
+fn inner_mut_fields_and_exclusive_references_remain_writable() {
+    is_clean(
+        r"
+        struct Value { mut writable: i32, plain: i32 }
+        struct Holder { mut reference: &Value, owned: Value }
+        fun shared(holder: &Holder) {
+            holder.reference.writable = 1;
+            holder.owned.writable = 2;
+        }
+        fun exclusive(holder: &mut Holder) { holder.owned.plain = 3; }
+        ",
+    );
+}
+
+#[test]
+fn a_long_call_chain_keeps_interior_writes_for_every_parameter() {
+    let mut source = String::from(
+        r"
+        struct Inner { value: i32 }
+        struct Holder { mut inner: Inner }
+        fun write0(unused: i32, holder: &Holder) { holder.inner.value = 1; }
+        ",
+    );
+    for index in 1..=34 {
+        source.push_str(&format!(
+            "fun write{index}(unused: i32, holder: &Holder) {{ write{}(unused, holder); }}\n",
+            index - 1,
+        ));
+    }
+    source.push_str(
+        r"
+        fun f() {
+            let holder = Holder { inner: Inner { value: 0 } };
+            let held = &holder.inner.value;
+            write34(0, &holder);
+            let _ = *held;
+        }
+        ",
+    );
+    let result = analyze(&source);
+    assert_has_code(&result, "E0300");
+}
+
+#[test]
+fn a_truncated_borrow_path_still_blocks_interior_replacement() {
+    let mut source = String::from("struct Leaf { value: i32 }\n");
+    source.push_str("struct Node9 { mut inner: Leaf }\n");
+    for index in 0..9 {
+        source.push_str(&format!(
+            "struct Node{index} {{ inner: Node{} }}\n",
+            index + 1
+        ));
+    }
+    let path = format!("holder{}", ".inner".repeat(10));
+    source.push_str(&format!(
+        r"
+        fun borrow(holder: &Node0) -> &i32 {{ &{path}.value }}
+        fun replace(holder: &Node0) {{ {path} = Leaf {{ value: 7 }}; }}
+        fun f(holder: &Node0) {{
+            let held = borrow(holder);
+            replace(holder);
+            let _ = *held;
+        }}
+        "
+    ));
+    let result = analyze(&source);
+    assert_has_code(&result, "E0300");
+}
+
+#[test]
+fn an_unknown_call_tracks_mut_fields_inside_plain_fields() {
+    let result = analyze(
+        r"
+        struct Leaf { value: i32 }
+        struct Inner { mut leaf: Leaf }
+        struct Holder { inner: Inner }
+        trait Writer { fun write(&self, holder: &Holder); }
+        fun forward(callback: &dyn Writer, holder: &Holder) {
+            callback.write(holder);
+        }
+        fun f(callback: &dyn Writer) {
+            let holder = Holder { inner: Inner { leaf: Leaf { value: 0 } } };
+            let held = &holder.inner.leaf.value;
+            forward(callback, &holder);
+            let _ = *held;
+        }
+        ",
+    );
+    assert_has_code(&result, "E0300");
+}
+
+#[test]
 fn rejects_reference_escaping_a_drop_owner() {
     let result = analyze(
         r#"
