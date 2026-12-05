@@ -5,10 +5,10 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-anstream.workspace = true
-annotate-snippets.workspace = true
 clap.workspace = true
 
 riddle-syntax.workspace = true
 riddle-ast.workspace = true
+riddle-db.workspace = true
+riddle-diagnosis.workspace = true
 utils.workspace = true

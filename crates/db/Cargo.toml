@@ -8,3 +8,4 @@ la-arena.workspace = true
 rowan.workspace = true
 salsa.workspace = true
 riddle-syntax.workspace = true
+riddle-diagnosis.workspace = true

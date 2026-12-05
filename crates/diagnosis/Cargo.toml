@@ -1,0 +1,8 @@
+[package]
+name = "riddle-diagnosis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+annotate-snippets.workspace = true
+salsa.workspace = true

@@ -1,31 +1,43 @@
-use std::sync::Arc;
-use riddle_syntax::{ParseError, SyntaxNode};
-use rowan::GreenNode;
 use crate::Db;
-use crate::file::SourceFile;
+use crate::file::{Diagnostic, SourceFile};
+use riddle_diagnosis::{Diagnosis, DiagnosisLevel};
+use riddle_syntax::{SyntaxNode, parse};
+use rowan::GreenNode;
+use salsa::Accumulator;
+use std::path::PathBuf;
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ParsedFile {
+#[salsa::tracked]
+pub struct ParsedFile<'db> {
+    #[tracked]
+    #[returns(ref)]
     pub green: GreenNode,
-    pub errors: Vec<ParseError>,
 }
 
-impl ParsedFile{
-    pub fn syntax(&self) -> SyntaxNode{
-        SyntaxNode::new_root(self.green.clone())
+impl<'db> ParsedFile<'db> {
+    pub fn syntax(&self, db: &'db dyn Db) -> SyntaxNode {
+        SyntaxNode::new_root(self.green(db).clone())
     }
 }
 
-#[salsa::tracked(returns(clone))]
-pub fn parse_file(db: &dyn Db, file: SourceFile) -> Arc<ParsedFile> {
-    let parsed = riddle_syntax::parse(file.text(db));
-    Arc::new(ParsedFile{
-        green: parsed.syntax_node().green().to_owned(),
-        errors: parsed.errors().to_vec(),
-    })
+#[salsa::tracked]
+pub fn parse_file<'db>(db: &'db dyn Db, file: SourceFile) -> ParsedFile<'db> {
+    let text = file.text(db);
+    let path = PathBuf::from(file.path(db));
+    let res = parse(text);
+    for err in res.errors() {
+        Diagnostic(Diagnosis {
+            message: err.message.clone(),
+            path: Some(path.clone()),
+            range: err.range.clone(),
+            level: DiagnosisLevel::Error,
+            help: None,
+        })
+        .accumulate(db);
+    }
+    ParsedFile::new(db, res.into_green())
 }
 
-#[salsa::tracked(returns(copy))]
-pub fn parse_ok(db: &dyn Db, file: SourceFile) -> bool{
-    parse_file(db, file).errors.is_empty()
+#[salsa::tracked]
+pub fn parse_ok<'db>(db: &'db dyn Db, file: SourceFile) -> bool {
+    parse_file::accumulated::<Diagnostic>(db, file).is_empty()
 }

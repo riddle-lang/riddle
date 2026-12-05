@@ -1,10 +1,9 @@
 pub mod compile;
-pub mod diagnosis;
 
 use crate::compile::{BuildOption, compile};
-use crate::diagnosis::{DiagnosisKind, print_text_error};
 use clap::Parser;
 use std::path::PathBuf;
+use std::process::exit;
 use utils::CrateType::Bin;
 
 #[derive(Parser)]
@@ -27,8 +26,8 @@ fn run() -> anyhow::Result<()> {
 }
 
 fn main() {
-    let r = run();
-    if r.is_err() {
-        print_text_error(r.err().unwrap().to_string().as_str(), DiagnosisKind::Error);
+    if let Err(e) = run() {
+        eprintln!("Error: {e}");
+        exit(42);
     }
 }

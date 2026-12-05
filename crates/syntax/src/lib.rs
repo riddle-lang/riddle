@@ -4,8 +4,8 @@ mod syntax_kind;
 
 pub use syntax_kind::SyntaxKind;
 
-use crate::lexer::lex;
 use rowan::{GreenNode, Language, TextRange, TextSize};
+use crate::lexer::tokenize;
 
 /// 语言标识
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -34,6 +34,35 @@ pub struct TextEdit {
 }
 
 impl TextEdit {
+    /// Build a single edit that turns `old` into `new`.
+    /// Keeps only the common prefix and suffix, so this is not a minimal diff.
+    pub fn diff(old: &str, new: &str) -> TextEdit {
+        let mut prefix = old
+            .bytes()
+            .zip(new.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(prefix) || !new.is_char_boundary(prefix) {
+            prefix -= 1;
+        }
+
+        let limit = old.len().min(new.len()) - prefix;
+        let mut suffix = old
+            .bytes()
+            .rev()
+            .zip(new.bytes().rev())
+            .take(limit)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
+            suffix -= 1;
+        }
+
+        TextEdit {
+            delete: prefix..old.len() - suffix,
+            insert: new[prefix..new.len() - suffix].to_string(),
+        }
+    }
     /// Get the offset caused by the edit
     pub fn delta(&self) -> isize {
         self.insert.len() as isize - (self.delete.end - self.delete.start) as isize
@@ -77,13 +106,17 @@ pub struct Parse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
     pub message: String,
-    /// 字节偏移范围
+    /// byte
     pub range: std::ops::Range<usize>,
 }
 
 impl Parse {
     pub fn syntax_node(&self) -> SyntaxNode {
         SyntaxNode::new_root(self.green.clone())
+    }
+
+    pub fn into_green(self) -> GreenNode{
+        self.green
     }
 
     pub fn errors(&self) -> &[ParseError] {
@@ -101,35 +134,82 @@ impl Parse {
         (self.reparse_subtree(old_text, edit), true)
     }
 
-    /// If the character being edited is a trivia-token, it will have no effect on the meaning.
+    /// Fast path when an edit stays within a single trivia token (`Whitespace`
+    /// or `Comment`) and re-lexing with its immediate neighbors produces the
+    /// exact same token kinds and boundaries.
     fn reparse_trivia_token(&self, edit: &TextEdit) -> Option<Parse> {
         let root = self.syntax_node();
         let token = match root.covering_element(edit.range()) {
             SyntaxElement::Token(t) => t,
             SyntaxElement::Node(_) => return None,
         };
-        if token.kind() != SyntaxKind::Whitespace && token.kind() != SyntaxKind::Comment {
+        if !token.kind().is_trivia() {
             return None;
         }
-        let t_start = byte_range(token.text_range()).start;
+        let t_range = byte_range(token.text_range());
+        let t_start = t_range.start;
         let local = TextEdit {
             delete: (edit.delete.start - t_start)..(edit.delete.end - t_start),
             insert: edit.insert.clone(),
         };
         let new_text = splice_str(token.text(), &local);
-        if !new_text.chars().all(char::is_whitespace) {
+
+        // Re-lex `prev + new_text + next` with the real lexer so any boundary
+        // or kind change (`/` + `/` -> `//`, `fun` + `main` -> `funmain`,
+        // `Comment` -> `Whitespace`, comment swallowing next line, or adjacent
+        // whitespace merging) automatically falls back to a full/region parse.
+        let prev = token.prev_token();
+        let next = token.next_token();
+        let mut combined = String::with_capacity(
+            prev.as_ref().map_or(0, |t| t.text().len())
+                + new_text.len()
+                + next.as_ref().map_or(0, |t| t.text().len()),
+        );
+        let mut expected: Vec<(SyntaxKind, &str)> = Vec::with_capacity(3);
+        if let Some(p) = &prev {
+            combined.push_str(p.text());
+            expected.push((p.kind(), p.text()));
+        }
+        if !new_text.is_empty() {
+            combined.push_str(&new_text);
+            expected.push((token.kind(), &new_text));
+        }
+        if let Some(n) = &next {
+            combined.push_str(n.text());
+            expected.push((n.kind(), n.text()));
+        }
+
+        let relexed: Vec<(SyntaxKind, &str)> = tokenize(&combined)
+            .into_iter()
+            .map(|t| (t.kind, &combined[t.range]))
+            .collect();
+        if relexed != expected {
             return None;
         }
 
-        // Removing the last bit of whitespace or punctuation between two tokens
-        // can merge them into one (`fun` + `main` -> `funmain`), which changes
-        // token boundaries and therefore needs a real re-lex. Only keep the
-        // fast path when the replacement still separates its neighbors.
-        if new_text.is_empty() && Self::separates_neighbours(&token) {
-            return None;
+        // If an existing parse error lies inside this trivia token, its byte
+        // range may change shape when re-lexed, so fall back to full/region parse.
+        let delta = edit.delta();
+        let mut errors = Vec::with_capacity(self.errors.len());
+        for e in &self.errors {
+            if e.range.start < t_range.end
+                && (e.range.end > t_range.start || e.range.start >= t_range.start)
+            {
+                return None;
+            }
+            let shift = if e.range.start >= t_range.end {
+                delta
+            } else {
+                0
+            };
+            errors.push(ParseError {
+                message: e.message.clone(),
+                range: ((e.range.start as isize + shift) as usize)
+                    ..((e.range.end as isize + shift) as usize),
+            });
         }
 
-        // Whitespace that shrank to nothing must be removed, not kept as a
+        // Trivia that shrank to nothing must be removed, not kept as a
         // zero-length token: a fresh lex of the new text emits no such token,
         // so leaving one behind would make the incremental tree differ from a
         // full parse.
@@ -144,32 +224,8 @@ impl Parse {
 
         Some(Parse {
             green: new_root,
-            errors: self.errors.clone(),
+            errors,
         })
-    }
-
-    /// True when the token sits between two neighbors that would lex as a
-    /// single token if the token's text were deleted.
-    fn separates_neighbours(token: &SyntaxToken) -> bool {
-        let attach = |kind: SyntaxKind| {
-            matches!(
-                kind,
-                SyntaxKind::Ident
-                    | SyntaxKind::IntNumber
-                    | SyntaxKind::KwFun
-                    | SyntaxKind::KwLet
-                    | SyntaxKind::I32
-            )
-        };
-        let prev = token.prev_token().filter(|t| !t.kind().is_trivia());
-        let next = token.next_token().filter(|t| !t.kind().is_trivia());
-        match (prev, next) {
-            (Some(p), Some(n)) => {
-                (attach(p.kind()) && attach(n.kind()))
-                    || (p.kind() == SyntaxKind::Minus && n.kind() == SyntaxKind::Arrow)
-            }
-            _ => false,
-        }
     }
 
     /// Try to find a safe ancestor node
@@ -255,6 +311,9 @@ impl Parse {
         let region = &new_text[byte_range(new_t)];
 
         let region_parse = region_parse(kind, region);
+        if !Self::is_valid_region(kind, &region_parse) {
+            return parse(&new_text);
+        }
         let new_root = target.replace_with(region_parse.green.clone());
 
         let errors = Self::merge_errors(
@@ -267,6 +326,28 @@ impl Parse {
         Parse {
             green: new_root,
             errors,
+        }
+    }
+
+    fn is_valid_region(kind: RegionKind, region_parse: &RegionParse) -> bool {
+        if region_parse.has_trailing_tokens {
+            return false;
+        }
+        let root = region_parse.syntax_node();
+        let mut tokens = root.descendants_with_tokens().filter_map(|el| match el {
+            SyntaxElement::Token(t) if !t.kind().is_trivia() => Some(t.kind()),
+            _ => None,
+        });
+        let first = tokens.next();
+        let last = tokens.last().or(first);
+
+        match kind {
+            RegionKind::Function => {
+                first == Some(SyntaxKind::KwFun) && last == Some(SyntaxKind::RBrace)
+            }
+            RegionKind::Block => {
+                first == Some(SyntaxKind::LBrace) && last == Some(SyntaxKind::RBrace)
+            }
         }
     }
 }
@@ -290,6 +371,7 @@ impl Into<SyntaxKind> for RegionKind {
 pub struct RegionParse {
     green: GreenNode,
     errors: Vec<ParseError>,
+    has_trailing_tokens: bool,
 }
 
 impl RegionParse {
@@ -307,13 +389,13 @@ impl RegionParse {
 }
 
 pub fn region_parse(kind: RegionKind, text: &str) -> RegionParse {
-    let tokens = lex(text);
+    let tokens = tokenize(text);
     parser::parse_region(kind, text, &tokens)
 }
 
 /// 解析入口
 pub fn parse(text: &str) -> Parse {
-    let tokens = lexer::lex(text);
+    let tokens = tokenize(text);
     parser::parse(text, &tokens)
 }
 
@@ -336,5 +418,136 @@ mod tests {
         assert!(!parse.ok());
         // 不应 panic，且树完整覆盖输入
         assert_eq!(parse.syntax_node().text().to_string(), "fun ( } let =");
+    }
+
+    #[test]
+    fn diff_round_trips() {
+        for (old, new) in [
+            ("", "fun main() {}"),
+            ("fun main() {}", ""),
+            ("let x = 1;", "let x = 42;"),
+            ("fun main() {}\n", "fun main() {}"),
+            ("©", "é"), // common suffix starts inside a char
+            ("abc", "abc"),
+        ] {
+            let edit = TextEdit::diff(old, new);
+            assert_eq!(splice_str(old, &edit), new, "{old:?} -> {new:?}");
+        }
+    }
+
+    #[test]
+    fn correct_resolution_function_body() {
+        let old = "fun a(){}";
+        let new = "fun a(){1+1}";
+        let edit = TextEdit::diff(old, new);
+        let p = parse(old);
+        assert!(p.ok());
+
+        let (reparsed, subtree) = p.reparse(old, &edit);
+        assert!(subtree, "edit inside the braces should take the subtree path");
+        assert!(reparsed.ok(), "{:?}", reparsed.errors());
+
+        let full = parse(new);
+        assert_eq!(
+            format!("{:?}", reparsed.syntax_node()),
+            format!("{:?}", full.syntax_node()),
+            "incremental tree must match a full parse of the new text"
+        );
+    }
+
+    fn collect_tokens(node: &SyntaxNode) -> Vec<(SyntaxKind, String)> {
+        node.descendants_with_tokens()
+            .filter_map(|el| match el {
+                SyntaxElement::Token(t) => Some((t.kind(), t.text().to_string())),
+                SyntaxElement::Node(_) => None,
+            })
+            .collect()
+    }
+
+    fn assert_reparse_matches_full(old: &str, new: &str) {
+        let edit = TextEdit::diff(old, new);
+        let p = parse(old);
+        let (reparsed, _) = p.reparse(old, &edit);
+        let full = parse(new);
+
+        assert_eq!(
+            collect_tokens(&reparsed.syntax_node()),
+            collect_tokens(&full.syntax_node()),
+            "token mismatch for {old:?} -> {new:?}"
+        );
+        assert_eq!(
+            format!("{:?}", reparsed.syntax_node()),
+            format!("{:?}", full.syntax_node()),
+            "tree mismatch for {old:?} -> {new:?}"
+        );
+        assert_eq!(
+            reparsed.errors(),
+            full.errors(),
+            "error mismatch for {old:?} -> {new:?}"
+        );
+    }
+
+    #[test]
+    fn reparse_falls_back_on_early_closing_brace() {
+        assert_reparse_matches_full("fun a() { let x = 1; }", "fun a() {} let x = 1; }");
+    }
+
+    #[test]
+    fn reparse_falls_back_when_fun_keyword_merges() {
+        assert_reparse_matches_full("fun a(){}", "funa(){}");
+    }
+
+    #[test]
+    fn reparse_trivia_shifts_subsequent_error_ranges() {
+        let old = "fun a() {  @ }";
+        let new = "fun a() { @ }";
+        let edit = TextEdit::diff(old, new);
+        let p = parse(old);
+        assert_eq!(p.errors()[0].range, 11..12);
+        let (reparsed, subtree) = p.reparse(old, &edit);
+        assert!(!subtree, "whitespace edit should take the trivia fast path");
+        assert_eq!(reparsed.errors()[0].range, 10..11);
+        assert_reparse_matches_full(old, new);
+    }
+
+    #[test]
+    fn reparse_trivia_falls_back_when_slashes_merge_into_comment() {
+        assert_reparse_matches_full("/ /", "//");
+        assert_reparse_matches_full("fun a() { / / }", "fun a() { // }");
+    }
+
+    #[test]
+    fn reparse_trivia_falls_back_when_comment_becomes_whitespace() {
+        assert_reparse_matches_full("//", "  ");
+        assert_reparse_matches_full("fun a() { //\n}", "fun a() {   \n}");
+    }
+
+    #[test]
+    fn reparse_matches_full_parse_token_by_token_on_single_edits() {
+        let samples = [
+            "fun a() { let x = 1 + 2; }",
+            "fun main(x: i32) -> i32 { let y = x; y }",
+            "fun a() { @ }",
+            "// hi\nfun a() { / / }",
+        ];
+        let inserts = ["{", "}", ";", " ", "a", "/", "\n"];
+
+        for old in samples {
+            for (idx, _) in old.char_indices().chain(std::iter::once((old.len(), '\0'))) {
+                for ins in inserts {
+                    let mut new = String::with_capacity(old.len() + ins.len());
+                    new.push_str(&old[..idx]);
+                    new.push_str(ins);
+                    new.push_str(&old[idx..]);
+                    assert_reparse_matches_full(old, &new);
+                }
+            }
+            for (idx, ch) in old.char_indices() {
+                let mut new = String::with_capacity(old.len());
+                new.push_str(&old[..idx]);
+                new.push_str(&old[idx + ch.len_utf8()..]);
+                assert_reparse_matches_full(old, &new);
+            }
+        }
     }
 }

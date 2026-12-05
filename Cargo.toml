@@ -12,9 +12,14 @@ anstream = "1"
 annotate-snippets = "0.12.16"
 clap = { version = "4", features = ["derive"] }
 la-arena = "0.3.1"
+logos = "0.16.1"
 rowan = "0.17.0"
 salsa = "0.28"
 rustc-hash = "2"
+toml = "1"
+glob = "0.3"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
 
 # project
 clue = { path = "crates/clue" }
@@ -24,4 +29,5 @@ riddlec = { path = "crates/riddlec" }
 riddle-ast = { path = "crates/ast" }
 riddle-lsp = { path = "crates/riddle-lsp" }
 riddle-hir-def = { path = "crates/hir-def" }
+riddle-diagnosis = { path = "crates/diagnosis" }
 utils = { path = "crates/utils" }

@@ -1,37 +1,59 @@
+use logos::Logos;
 use std::fmt::Formatter;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Logos, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 pub enum SyntaxKind {
     // --- tokens ---
+    #[regex(r"[_a-zA-Z][_a-zA-Z0-9]*")]
     Ident,
+    #[regex(r"[0-9]+")]
     IntNumber,
+    #[regex(r#""(?:\\.|[^"\\])*""#)]
     String,
 
     // keywords
+    #[token("fun")]
     KwFun,
+    #[token("let")]
     KwLet,
 
     // type keywords
+    #[token("i32")]
     I32,
 
     // operator
-    Plus,      // +
-    Minus,     // -
-    Star,      // *
-    Slash,     // /
-    Eq,        // =
-    LParen,    // (
-    RParen,    // )
-    LBrace,    // {
-    RBrace,    // }
-    Semicolon, // ;
-    Arrow,     // ->
-    Comma,     // ,
-    Colon,     // :
+    #[token("+")]
+    Plus,
+    #[token("-")]
+    Minus,
+    #[token("*")]
+    Star,
+    #[token("/")]
+    Slash,
+    #[token("=")]
+    Eq,
+    #[token("(")]
+    LParen,
+    #[token(")")]
+    RParen,
+    #[token("{")]
+    LBrace,
+    #[token("}")]
+    RBrace,
+    #[token(";")]
+    Semicolon,
+    #[token("->")]
+    Arrow,
+    #[token(",")]
+    Comma,
+    #[token(":")]
+    Colon,
 
     // special
+    #[regex(r"[ \t\r\n]+")]
     Whitespace,
+    #[regex(r"//[^\r\n]*", allow_greedy = true)]
     Comment,
     ErrorToken,
     Eof,
@@ -49,6 +71,7 @@ pub enum SyntaxKind {
     Literal,
     NameRef,     // ident in value
     Name,        // ident in define
+    FuncCall,    // function call
     LiteralType, // builtin types such as `i32`, etc.
     ErrorNode,
 
@@ -115,6 +138,7 @@ kind_text! {
     BinaryExpr  => "<binary expression>",
     ParenExpr   => "<parenthesized expression>",
     Literal     => "<literal>",
+    FuncCall    => "<function call>",
     NameRef     => "<name reference>",
     Name        => "<name>",
     LiteralType => "<builtin-type>",

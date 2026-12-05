@@ -3,6 +3,7 @@ use crate::{Parse, ParseError, RegionKind, RegionParse, SyntaxKind};
 use rowan::GreenNodeBuilder;
 use std::cell::Cell;
 use std::ops::Range;
+use crate::SyntaxKind::{FuncCall, NameRef};
 
 /// Maximum nesting depth for expressions and blocks.
 const MAX_NESTING_DEPTH: usize = 48;
@@ -356,7 +357,15 @@ impl Parser<'_> {
             self.eat_trivia();
             match self.current() {
                 SyntaxKind::RBrace | SyntaxKind::Eof => break,
-                _ => self.parse_stmt(),
+                _ => {
+                    let start_pos = self.pos;
+                    self.parse_stmt();
+                    if self.pos == start_pos {
+                        let m = self.start();
+                        self.bump();
+                        m.complete(self, SyntaxKind::ErrorNode);
+                    }
+                }
             }
         }
         self.expect(SyntaxKind::RBrace);
@@ -390,6 +399,8 @@ impl Parser<'_> {
     /// folded into the current expression; weaker operators are left for the
     /// caller to handle, which is how precedence and associativity are
     /// expressed. Top-level callers pass `0` to accept any operator.
+    ///
+    /// If `None` is returned, the parsing failed, and the result can be discarded directly.
     fn parse_expr(&mut self, min_bp: u8) -> Option<CompletedMarker> {
         use SyntaxKind::*;
         let _rdg = RiddleDepthGuard::enter();
@@ -407,9 +418,10 @@ impl Parser<'_> {
                 m.complete(self, Literal)
             }
             Ident => {
-                let m = self.start();
-                self.bump();
-                m.complete(self, NameRef)
+                match self.nth(1) {
+                    LParen => self.parse_func_call(),
+                    _ => self.parse_name_ref()
+                }
             }
             // group expr
             LParen => {
@@ -449,6 +461,46 @@ impl Parser<'_> {
         Some(lhs)
     }
 
+    fn parse_name_ref(&mut self) -> CompletedMarker{
+        let m = self.start();
+        self.bump();
+        m.complete(self, NameRef)
+    }
+
+    fn parse_func_call(&mut self) -> CompletedMarker {
+        let m = self.start();
+        self.parse_name_ref();
+        self.expect(SyntaxKind::LParen);
+        loop {
+            match self.current() {
+                SyntaxKind::RParen => {
+                    self.bump();
+                    break;
+                }
+                SyntaxKind::Eof | SyntaxKind::RBrace | SyntaxKind::Semicolon => {
+                    self.insert_missing(SyntaxKind::RParen);
+                    break;
+                }
+                _ => {
+                    if self.parse_expr(0).is_some() {
+                        if self.eat(SyntaxKind::Comma) {
+                            // todo: 在未来可能允许尾随逗号，删掉下面
+                            if self.at(SyntaxKind::RParen) {
+                                self.error_no_bump("expected expression after `,`".into());
+                            }
+                        } else if !self.at(SyntaxKind::RParen) {
+                            self.insert_missing(SyntaxKind::Comma);
+                        }
+                    } else {
+                        self.eat(SyntaxKind::Comma);
+                    }
+                }
+            }
+        }
+        m.complete(self, FuncCall)
+    }
+
+
     // ==== Type ====
 
     fn parse_type(&mut self) {
@@ -467,14 +519,15 @@ impl Parser<'_> {
     /// Parses one closed production (Function/Block) plus any trailing junk.
     /// Everything stays inside the root, so the green tree remains lossless
     /// even when the region was cut by an edit.
-    fn run_region(&mut self, kind: RegionKind) {
+    fn run_region(&mut self, kind: RegionKind) -> bool {
         let m = self.start();
         match kind {
             RegionKind::Function => self.parse_item_func_inner(),
             RegionKind::Block => self.block_inner(),
         }
         self.eat_trivia();
-        if !self.at(SyntaxKind::Eof) {
+        let has_trailing_tokens = !self.at(SyntaxKind::Eof);
+        if has_trailing_tokens {
             self.error_no_bump("trailing tokens after region".into());
             let e = self.start();
             while !self.at(SyntaxKind::Eof) {
@@ -483,6 +536,7 @@ impl Parser<'_> {
             e.complete(self, SyntaxKind::ErrorNode);
         }
         m.complete(self, kind.into());
+        has_trailing_tokens
     }
 }
 
@@ -494,10 +548,11 @@ pub(crate) fn parse_region(kind: RegionKind, text: &str, tokens: &[Token]) -> Re
         events: Vec::new(),
         errors: Vec::new(),
     };
-    p.run_region(kind);
+    let has_trailing_tokens = p.run_region(kind);
     RegionParse {
         green: build_green(&p.events, text, tokens),
         errors: p.errors,
+        has_trailing_tokens,
     }
 }
 
@@ -577,5 +632,51 @@ fn build_tree(events: &[Event], text: &str, tokens: &[Token], errors: Vec<ParseE
     Parse {
         green: build_green(events, text, tokens),
         errors,
+    }
+}
+
+#[cfg(test)]
+mod test{
+    use crate::parse;
+
+    #[test]
+    fn extra_semicolon_and_rparen_in_block_do_not_hang() {
+        for input in [
+            "fun main() { ; }",
+            "fun main() { let x = 1;; }",
+            "fun main() { ) }",
+            "fun main() { 1 ) }",
+        ] {
+            let p = parse(input);
+            assert!(!p.ok(), "expected parse error for {input:?}");
+            assert_eq!(p.syntax_node().text().to_string(), input);
+        }
+    }
+
+    #[test]
+    fn parses_func_call_with_args() {
+        let p = parse("fun main() { f(1, 2 + 3); g(); }");
+        assert!(p.ok(), "{:?}", p.errors());
+        let calls: Vec<String> = p
+            .syntax_node()
+            .descendants()
+            .filter(|n| n.kind() == crate::SyntaxKind::FuncCall)
+            .map(|n| n.text().to_string())
+            .collect();
+        assert_eq!(calls, ["f(1, 2 + 3)", "g()"]);
+    }
+
+    #[test]
+    fn broken_func_call_args_do_not_hang() {
+        for input in [
+            "fun main() { f( }",
+            "fun main() { f(1 2); }",
+            "fun main() { f(; }",
+            "fun main() { f(1, 2, ); }",
+        ] {
+            let p = parse(input);
+            assert!(!p.ok(), "expected parse error for {input:?}");
+            assert_eq!(p.syntax_node().text().to_string(), input);
+        }
     }
 }
