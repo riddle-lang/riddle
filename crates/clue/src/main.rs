@@ -1,9 +1,7 @@
-pub mod compile;
-pub mod increment;
-pub mod lock;
+pub mod project;
 
 use clap::{Parser, Subcommand};
-use crate::compile::compile_crate;
+use crate::project::build;
 
 const CLUE_TOML: &str = "Clue.toml";
 const CLUE_LOCK: &str = "Clue.lock";
@@ -30,10 +28,7 @@ fn main() {
             todo!()
         }
         Commands::Build =>{
-            let r = compile_crate();
-            if r.is_err(){
-                println!("{}", r.err().unwrap());
-            }
+            build().unwrap();
         }
     }
 }
