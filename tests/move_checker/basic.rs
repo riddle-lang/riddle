@@ -2419,10 +2419,7 @@ fn reference_field_chain_borrow_conflicts_within_field() {
 
 #[test]
 fn wildcard_index_moves_within_one_iteration_are_rejected() {
-    // Dynamic-index moves reset at the loop head (the std array
-    // `IntoIterator` moves a different element each iteration), but two
-    // dynamic-index moves of the same array within ONE iteration body are
-    // still rejected.
+    // Repeated dynamic-index moves conflict even before a backedge.
     let result = analyze(
         r"
         struct Token { value: i32 }
@@ -2807,4 +2804,174 @@ fn a_block_tail_moves_the_local_it_returns() {
         "expected E0100 for reading a local moved by a block tail, got {:#?}",
         result.diagnostics
     );
+}
+
+#[test]
+fn conditional_writes_preserve_skipped_moves_and_loans() {
+    for branch in [
+        "if flag { r = &y; }",
+        "while flag { r = &y; break; }",
+        "match flag { true => {}, false => { r = &y; } };",
+        "let unused = flag && { r = &y; true };",
+        "let unused = flag || { r = &y; true };",
+    ] {
+        let source = format!(
+            "fun f(flag: bool) -> i32 {{
+            let mut x = 1; let y = 2; let mut r = &x;
+            {branch}
+            x = 5; *r
+        }}"
+        );
+        let result = analyze(&source);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "E0303"),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+
+    for branch in [
+        "if flag { x = T { n: 2 }; }",
+        "while flag { x = T { n: 2 }; break; }",
+        "let unused = flag && { x = T { n: 2 }; true };",
+        "let unused = flag || { x = T { n: 2 }; false };",
+    ] {
+        let source = format!(
+            "struct T {{ n: i32 }} fun f(flag: bool) -> i32 {{
+            let mut x = T {{ n: 1 }}; let old = x; {branch} x.n
+        }}"
+        );
+        let result = analyze(&source);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "E0100"),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn short_circuit_rhs_does_not_guarantee_initialization() {
+    for op in ["false &&", "true ||"] {
+        let source = format!("fun f() -> i32 {{ let x: i32; let b = {op} {{ x = 7; true }}; x }}");
+        let result = analyze(&source);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "E0059"),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn destructuring_validates_each_target_and_initializes_delayed_bindings() {
+    let result = analyze("fun f() -> i32 { let a: i32; let b: i32; (a, b) = (3, 4); a + b }");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    for assignment in ["(x, y) = (3, 4);", "P { y: y, x: x } = P { x: 3, y: 4 };"] {
+        let source = format!(
+            "struct P {{ x: i32, y: i32 }} fun f() -> i32 {{
+            let mut x = 1; let mut y = 2; let r = &x; {assignment} *r
+        }}"
+        );
+        let result = analyze(&source);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "E0303"),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn struct_assignment_preserves_the_correct_field_loan() {
+    for (written, conflict) in [("x", true), ("y", false)] {
+        let source = format!(
+            "struct Pair {{ a: &i32, b: &i32 }} fun f() -> i32 {{
+            let mut x = 1; let mut y = 2;
+            let a: &i32; let b: &i32;
+            Pair {{ a: a, b: b }} = Pair {{ b: &y, a: &x }};
+            let old = *b; {written} = 4; *a + old
+        }}"
+        );
+        let result = analyze(&source);
+        assert_eq!(
+            result.diagnostics.iter().any(|d| d.code == "E0303"),
+            conflict,
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn assignment_indexes_consume_call_arguments() {
+    for assignment in ["a[take(t)] = 1;", "(a[take(t)], y) = (1, 2);"] {
+        let source = format!(
+            "struct T {{ n: i32 }} fun take(t: T) -> i32 {{ 0 }}
+            fun f(t: T) -> i32 {{ let mut a = [0]; let mut y = 0; {assignment} t.n }}"
+        );
+        let result = analyze(&source);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "E0100"),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn loop_backedges_track_dynamic_moves_on_owned_arrays() {
+    for header in [
+        "fun f() { let a = [T { n: 1 }, T { n: 2 }];",
+        "fun f(a: [T; 2]) {",
+    ] {
+        let source = format!(
+            "struct T {{ n: i32 }} fun take(t: T) {{}} {header}
+            let i = 0; let mut n = 0;
+            while n < 2 {{ take(a[i]); n += 1; }}
+        }}"
+        );
+        let result = analyze(&source);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "E0100"),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn strict_countdown_reads_distinct_elements_but_consumes_the_array() {
+    let prefix = "struct T { n: i32 } fun take(t: T) {} fun f(a: [T; 2]) {
+        let mut i = 2usize; while i > 0usize { i -= 1usize; take(a[i]); }";
+    let ok = analyze(&format!("{prefix} }}"));
+    assert!(ok.diagnostics.is_empty(), "{:?}", ok.diagnostics);
+    let bad = analyze(&format!("{prefix} take(a[0]); }}"));
+    assert!(
+        bad.diagnostics.iter().any(|d| d.code == "E0100"),
+        "{:?}",
+        bad.diagnostics
+    );
+}
+
+#[test]
+fn replacing_a_moved_field_restores_its_owner() {
+    let result = analyze(
+        "struct T { n: i32 } struct S { value: T }
+        fun f(mut s: S) -> S { let old = s.value; s.value = T { n: 3 }; s }",
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+}
+
+#[test]
+fn exhaustive_reinitialization_of_moved_parameters_is_allowed() {
+    let result = analyze(
+        "struct T { n: i32 }
+        fun f(mut t: T, flag: bool) -> T {
+            let old = t;
+            match flag { true => { t = T { n: 1 }; }, false => { t = T { n: 2 }; } };
+            t
+        }",
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
 }

@@ -294,6 +294,22 @@ impl Session {
         self.interpreter.call(name, args)
     }
 
+    /// Loads updated functions without replaying previous statements.
+    pub fn load_module(&mut self, module: &Module, source_files: Vec<SourceFile>) {
+        self.interpreter.load_module(module, source_files);
+    }
+
+    /// Executes the new statements. The optional trailing value echo is
+    /// excluded from the permanent statement count on the next resume.
+    pub fn resume_repl(&mut self, echo: bool) -> Result<(), Trap> {
+        self.interpreter.run_repl(false, echo)
+    }
+
+    /// Drops live REPL values after the final accepted statement.
+    pub fn finish_repl(&mut self) -> Result<(), Trap> {
+        self.interpreter.run_repl(true, false)
+    }
+
     /// Renders a value with the given static type.
     #[must_use]
     pub fn render(&self, val: &Val, ty: &mir::types::Type) -> String {

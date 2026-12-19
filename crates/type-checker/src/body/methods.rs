@@ -1299,7 +1299,53 @@ impl TypeChecker<'_> {
         Some(field_ty)
     }
 
-    /// Check that the LHS of an assignment targets a mutable binding.
+    /// Assignment requires a place. Taking a mutable reference or invoking
+    /// a mutable receiver can also materialize a temporary.
+    pub(super) fn check_assignment_target(
+        &mut self,
+        ctx: &mut BodyCtx<'_>,
+        lhs: ExprId,
+        span: Option<rowan::TextRange>,
+    ) {
+        match ctx.body.exprs[lhs].clone() {
+            Expr::Tuple { elements } => {
+                for element in elements {
+                    self.check_assignment_target(ctx, element, ctx.expr_range(element));
+                }
+                return;
+            }
+            Expr::Struct {
+                fields,
+                resolved: Some(ResolvedName::Struct(_)),
+                ..
+            } => {
+                for field in fields {
+                    self.check_assignment_target(ctx, field.value, ctx.expr_range(field.value));
+                }
+                return;
+            }
+            Expr::Path {
+                resolved:
+                    Some(
+                        ResolvedName::PatternBinding(_)
+                        | ResolvedName::Param(_)
+                        | ResolvedName::LambdaParam { .. },
+                    ),
+                ..
+            }
+            | Expr::FieldAccess { .. }
+            | Expr::IndexAccess { .. }
+            | Expr::Unary {
+                op: UnaryOp::Deref, ..
+            } => {}
+            _ => {
+                self.diagnostic("E0031", "invalid assignment target", span);
+                return;
+            }
+        }
+        self.check_assign_mut(ctx, lhs, span);
+    }
+
     pub(super) fn check_assign_mut(
         &mut self,
         ctx: &mut BodyCtx<'_>,
@@ -1334,6 +1380,17 @@ impl TypeChecker<'_> {
             return;
         }
         self.record_value_use(ctx, lhs, ValueUse::Mutable);
+        if let Expr::FieldAccess { base, .. } | Expr::IndexAccess { base, .. } = ctx.body.exprs[lhs]
+        {
+            match self.result.expr_types.get(&(ctx.body_id, base)) {
+                Some(Type::Ptr { mutable: false, .. }) => {
+                    self.diagnostic("E0031", "cannot mutate through a const pointer", span)
+                }
+                Some(Type::Ref(..) | Type::Ptr { .. }) => {}
+                _ => self.check_assign_mut(ctx, base, span),
+            }
+            return;
+        }
         if let Some((id, name)) = Self::root_binding_of_expr(ctx, lhs)
             && !ctx.bindings.is_mut(id)
             && !ctx.is_delayed_binding(id)

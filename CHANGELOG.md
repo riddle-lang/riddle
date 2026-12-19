@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- The REPL evaluates initializers immediately and resumes from the last accepted statement. File writes and other effects run once. Reset and session exit drop live values. A runtime failure clears bindings and keeps definitions.
+
+- Move and initialization checks now account for skipped branches, short-circuit operands, loop backedges and each assignment target. Struct and enum initializers evaluate fields in source order and store them in declaration order. Duplicate struct fields are rejected.
+
+- The interpreter and C backend agree on entry signatures. Float casts saturate at the 64-bit limits, and negative exit codes preserve their low byte. Reading a copyable field keeps its owner's destructor active.
+
+- Project diagnostics use the configured target width. Clue verifies complete library cache entries before restoring them. Native package builds omit unused private functions so a custom runtime does not have to supply unrelated standard library symbols.
+
 - LSP completion keeps recovered syntax available while other code contains parse errors, and full compiler checks still reject invalid programs. Cancelled requests now stop their blocking analyses and lock waits, including document and workspace pull diagnostics; cancelled type checks preserve the last complete cache. Project indexes share cached snapshots and reuse file coordinate tables, while background indexing retries with current buffers after edits and opening or closing a buffer preserves unchanged body caches.
 
 - Soundness checks now confine mutable borrows of interior-mutable fields to the call that creates them, including implicit receivers, returned references, stored references and indirect callbacks reached through forwarding functions. A `mut` field no longer grants write access through a shared reference stored inside it, and shared access to a container cannot expose its stored mutable references for writing. Returned borrows retain their field paths, so replacing a `String` through a shared receiver rejects a live view into its buffer instead of freeing bytes the view still reads. If interior-write analysis reaches its iteration limit, it assumes unknown writes for every parameter. Regression tests cover these failures and preserve disjoint writes and independently stored references.

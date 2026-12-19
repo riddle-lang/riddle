@@ -534,3 +534,44 @@ fn rejects_a_mut_field_on_an_enum_variant() {
         result.diagnostics
     );
 }
+
+#[test]
+fn duplicate_struct_fields_are_rejected() {
+    let result = check("struct P { x: i32 } fun f() { let p = P { x: 1, x: 2 }; }");
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E0006" && d.message.contains("duplicate")),
+        "{:?}",
+        result.diagnostics
+    );
+}
+
+#[test]
+fn invalid_assignment_targets_are_rejected_recursively() {
+    for source in [
+        "fun f() { 1 = 2; }",
+        "enum E { V { n: i32 }, Other } fun f() { let mut x = 0; E::V { n: x } = E::Other; }",
+        "fun f() { let mut y = 0; (1, y) = (9, 5); }",
+        "fun f() { let x = 0; let mut y = 0; (x, y) = (9, 5); }",
+        "fun f(r: &i32) { let mut y = 0; (*r, y) = (9, 5); }",
+        "struct P { x: i32 } fun f(p: P) { p.x = 3; }",
+        "struct P { x: i32 } fun f(p: P) { P { x: p.x } = P { x: 3 }; }",
+        "fun f(a: [i32; 2]) { a[1] = 3; }",
+        "fun f(p: *const i32) { unsafe { p[0] = 1; } }",
+    ] {
+        let result = check(source);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == "E0031"),
+            "{source}: {:?}",
+            result.diagnostics
+        );
+    }
+}
+
+#[test]
+fn mutable_parameter_and_reference_assignment_are_allowed() {
+    let result = check("struct P { x: i32 } fun f(mut p: P, r: &mut P) { p.x = 1; r.x = 2; }");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+}

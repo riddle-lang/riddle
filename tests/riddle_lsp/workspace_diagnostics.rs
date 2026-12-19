@@ -909,3 +909,35 @@ fn assert_distinct_anonymous_function_diagnostic() {
         assert!(!source[label.range].trim().is_empty());
     }
 }
+
+#[test]
+fn project_diagnostics_apply_the_manifest_pointer_width() {
+    let root = temp_root("project-target-width");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Clue.toml"),
+        "[package]\nname = \"app\"\n[build]\ntarget = \"i686-pc-windows-msvc\"\n",
+    )
+    .unwrap();
+    let path = root.join("src/main.rid");
+    let text = "fun main() { let n = 4294967296usize; }";
+    fs::write(&path, text).unwrap();
+    let uri = lsp_types::Url::from_file_path(&path).unwrap();
+    let docs = HashMap::from([(uri.clone(), Document::new(text, Some(1)))]);
+    let diagnostics = collect_document_diagnostics(
+        &uri,
+        text,
+        &docs,
+        CompileOptions {
+            pointer_width_bits: 64,
+            ..Default::default()
+        },
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == Some(lsp_types::NumberOrString::String("E0011".into()))),
+        "{diagnostics:?}"
+    );
+    let _ = fs::remove_dir_all(root);
+}

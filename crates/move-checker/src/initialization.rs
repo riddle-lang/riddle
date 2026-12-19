@@ -127,10 +127,13 @@ impl Checker<'_> {
                     let state = self.analyze_place(lhs, state);
                     self.assign(lhs, state, false)
                 } else if op.is_assignment() {
-                    let state = self.analyze_expr(lhs, state);
                     let state = self.analyze_expr(rhs, state);
-                    let state = self.analyze_place(lhs, state);
+                    let state = self.analyze_expr(lhs, state);
                     self.assign(lhs, state, true)
+                } else if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let state = self.analyze_expr(lhs, state);
+                    let rhs_state = self.analyze_expr(rhs, state.clone());
+                    FlowState::merge_paths(state, rhs_state)
                 } else {
                     let state = self.analyze_expr(lhs, state);
                     self.analyze_expr(rhs, state)
@@ -391,6 +394,12 @@ impl Checker<'_> {
 
     fn analyze_place(&mut self, expr_id: ExprId, state: FlowState) -> FlowState {
         match self.body.exprs[expr_id].clone() {
+            Expr::Tuple { elements } => elements
+                .into_iter()
+                .fold(state, |state, element| self.analyze_place(element, state)),
+            Expr::Struct { fields, .. } => fields
+                .into_iter()
+                .fold(state, |state, field| self.analyze_place(field.value, state)),
             Expr::Path { .. } => state,
             Expr::FieldAccess { base, .. } => self.analyze_place(base, state),
             Expr::IndexAccess { base, index } => {
@@ -406,6 +415,19 @@ impl Checker<'_> {
     }
 
     fn assign(&mut self, lhs: ExprId, mut state: FlowState, compound: bool) -> FlowState {
+        match self.body.exprs[lhs].clone() {
+            Expr::Tuple { elements } => {
+                return elements.into_iter().fold(state, |state, element| {
+                    self.assign(element, state, compound)
+                });
+            }
+            Expr::Struct { fields, .. } => {
+                return fields.into_iter().fold(state, |state, field| {
+                    self.assign(field.value, state, compound)
+                });
+            }
+            _ => {}
+        }
         let Some((binding, direct)) = self.local_assignment(lhs) else {
             return state;
         };

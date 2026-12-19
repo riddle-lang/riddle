@@ -83,6 +83,13 @@ impl TypeChecker<'_> {
                 continue;
             };
 
+            if seen.contains(&field.name.0.as_str()) {
+                self.diagnostic(
+                    "E0006",
+                    format!("duplicate field `{}` in struct literal", field.name.0),
+                    span,
+                );
+            }
             seen.push(field.name.0.as_str());
             self.check_struct_field_visibility(ctx, *struct_id, expected_field, span);
             let pattern = self.lower_type_ref_with_params_at(

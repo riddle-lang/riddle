@@ -5,8 +5,8 @@ use rowan::TextRange;
 use hir::{
     HirFile,
     body::{
-        Body, BodyId, Expr, ExprId, PatId, Pattern, PatternBindingId, ResolvedName, SourceMap,
-        Stmt, StmtId, UnaryOp,
+        BinaryOp, Body, BodyId, Expr, ExprId, PatId, Pattern, PatternBindingId, ResolvedName,
+        SourceMap, Stmt, StmtId, UnaryOp,
     },
     item_tree::{FunctionId, HirTypeRef},
     place::Place,
@@ -110,7 +110,7 @@ struct Origin {
 
 type Origins = HashSet<Origin>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct OriginValue {
     origins: Origins,
     fields: Vec<Self>,
@@ -866,14 +866,31 @@ impl Analyzer<'_> {
         let Expr::Struct { fields, .. } = ctx.body.exprs[expr_id].clone() else {
             unreachable!("expected struct expression");
         };
-        let mut origins = Origins::new();
         for field in &fields {
             self.move_check_expr(ctx, field.value);
             self.apply_recorded_value_use(ctx, field.value);
-            origins.extend(ctx.expr_origin_value(field.value).origins);
         }
         let value = if self.expr_may_carry_reference(ctx, expr_id) {
-            OriginValue::from_origins(origins)
+            if let Some(Type::Struct(id, _)) =
+                self.type_result.expr_types.get(&(ctx.body_id, expr_id))
+            {
+                let mut values =
+                    vec![OriginValue::default(); self.hir.item_tree.structs[*id].fields.len()];
+                for field in &fields {
+                    if let Some(index) = self.resolve_field_index(ctx.body_id, expr_id, &field.name)
+                    {
+                        values[index] = ctx.expr_origin_value(field.value);
+                    }
+                }
+                OriginValue::from_fields(values)
+            } else {
+                OriginValue::from_origins(
+                    fields
+                        .iter()
+                        .flat_map(|field| ctx.expr_origin_value(field.value).origins)
+                        .collect(),
+                )
+            }
         } else {
             for field in &fields {
                 Self::deactivate_unretained(ctx, field.value, &HashSet::new());
@@ -892,131 +909,198 @@ impl Analyzer<'_> {
         let Expr::Binary { lhs, rhs, op } = ctx.body.exprs[expr_id] else {
             unreachable!("expected binary expression");
         };
-        let direct_binding = (op == hir::body::BinaryOp::Assign)
-            .then(|| Self::local_assignment(ctx, lhs))
-            .flatten()
-            .filter(|(_, direct)| *direct)
-            .map(|(binding, _)| binding);
-        let lhs_place = if let Some(binding) = direct_binding {
-            // Whole-local assignment (`x = v`): the old value is not read, and
-            // the binding is re-initialized below.
-            ctx.release_local_if_dead(binding, lhs);
-            self.place_from_expr(ctx, lhs)
-        } else if op == hir::body::BinaryOp::Assign {
-            // A plain assignment writes its left-hand side without reading
-            // it: only a move of a place *containing* the target is an error
-            // (assigning into a wholly moved value), while moved places the
-            // target covers are re-initialized below.
-            if let Some(place) = self.place_from_expr(ctx, lhs) {
-                if let Some(moved) = ctx
-                    .moved_places
-                    .iter()
-                    .find(|moved| moved.is_prefix_of(&place))
-                {
-                    let name = Self::expr_name(ctx, lhs);
-                    let extra = Self::move_site_labels(ctx, moved);
-                    self.diag_with_labels(
-                        format!("use of moved value: `{name}`"),
-                        span,
-                        "E0100",
-                        &extra,
-                    );
-                }
-                Some(place)
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            self.move_check_expr(ctx, lhs);
+            self.apply_recorded_value_use(ctx, lhs);
+            let entry = ctx.move_state_snapshot();
+            let entry_origins = ctx.origin_snapshot();
+            self.move_check_expr(ctx, rhs);
+            self.apply_recorded_value_use(ctx, rhs);
+            if self.always_diverges(ctx, rhs) {
+                ctx.copy_move_state_snapshot(&entry);
+                ctx.restore_local_origins(&entry_origins);
             } else {
-                self.move_check_expr(ctx, lhs);
-                None
+                ctx.merge_move_state_snapshot(&entry);
+                ctx.merge_local_origins(&entry_origins);
             }
+            ctx.set_expr_origin_value(expr_id, OriginValue::default());
+            return;
+        }
+        if op == BinaryOp::Assign {
+            // MIR stages the right-hand value before evaluating target addresses.
+            self.move_check_expr(ctx, rhs);
+            let value = ctx.expr_origin_value(rhs);
+            self.apply_recorded_value_use(ctx, rhs);
+            self.move_check_assignment(ctx, lhs, value, span);
+            ctx.set_expr_origin_value(expr_id, OriginValue::default());
+            return;
+        }
+        if op.is_assignment() {
+            self.move_check_expr(ctx, rhs);
+            self.apply_recorded_value_use(ctx, rhs);
+            self.move_check_expr(ctx, lhs);
+            self.check_write(ctx, lhs, span);
         } else {
             self.move_check_expr(ctx, lhs);
-            self.place_from_expr(ctx, lhs)
-        };
-        self.move_check_expr(ctx, rhs);
-        if op.is_assignment() {
-            // A shared reference does not permit mutating what it points to.
-            // The write target is reached through the borrow whenever the
-            // left-hand side implicitly dereferences a `&T` base (`r.field`,
-            // `r[0]`) or spells the dereference out (`*r`).
-            if self.writes_through_shared_reference(ctx, lhs) {
-                let name = Self::expr_name(ctx, lhs);
-                self.diag(
-                    format!("cannot assign to `{name}` through a shared reference"),
-                    span,
-                    "E0309",
-                );
-            }
-            if let Some(lhs_place) = lhs_place.as_ref()
-                && Self::has_conflicting_place_move_borrow(ctx, lhs_place)
-            {
-                let name = Self::expr_name(ctx, lhs);
-                self.diag(
-                    format!("cannot assign to `{name}` while borrowed"),
-                    span,
-                    "E0303",
-                );
-            }
-            // Writing through a reference (`*m = v`, `m.field = v` with
-            // `m: &mut _`) writes the referent: loans derived from the same
-            // underlying place — a shared element reference still held by a
-            // closure, say — conflict even though the assignment's own place
-            // is rooted at the reference binding. The reference's own loan
-            // family (the incoming parameter seed included) stays excluded,
-            // matching the method-call path.
-            if self.place_has_explicit_reference_deref(ctx, lhs) {
-                for target in self.reference_write_targets(ctx, lhs) {
-                    self.borrow_conflicts(
-                        ctx,
-                        &target.place,
-                        BorrowKind::Mutable,
-                        &target.parents,
-                        span,
-                        lhs,
-                    );
-                }
-            }
-            if let Some((binding, direct)) = Self::local_assignment(ctx, lhs) {
-                let mut value = ctx.expr_origin_value(rhs);
-                if !direct {
-                    value.origins.extend(
-                        ctx.local_origins
-                            .get(&binding)
-                            .into_iter()
-                            .flatten()
-                            .cloned(),
-                    );
-                    value.fields.clear();
-                }
-                ctx.bind_origin_value(binding, value);
-            }
+            self.move_check_expr(ctx, rhs);
             self.apply_recorded_value_use(ctx, rhs);
-            if let Some(binding) = direct_binding {
-                let place = Place::root(binding);
-                ctx.bindings.mark_available(&Self::expr_name(ctx, lhs));
-                ctx.moved_places
-                    .retain(|moved| !place_overlaps(moved, &place));
-                ctx.moved_sites
-                    .retain(|moved, _| !place_overlaps(moved, &place));
-            } else if let Some(lhs_place) = self.place_from_expr(ctx, lhs) {
-                // Assigning to a place re-initializes everything at or inside
-                // it, so prior moves of those places no longer apply. This
-                // covers parameter fields, whose moves were previously
-                // untracked, and partially moved locals.
-                ctx.moved_places
-                    .retain(|moved| !lhs_place.is_prefix_of(moved));
-                ctx.moved_sites
-                    .retain(|moved, _| !lhs_place.is_prefix_of(moved));
+        }
+        self.apply_recorded_value_use(ctx, lhs);
+        Self::deactivate_unretained(ctx, lhs, &HashSet::new());
+        Self::deactivate_unretained(ctx, rhs, &HashSet::new());
+        ctx.set_expr_origin_value(expr_id, OriginValue::default());
+    }
+
+    fn check_write(&mut self, ctx: &mut BodyCtx<'_>, lhs: ExprId, span: Option<TextRange>) {
+        let lhs_place = self.place_from_expr(ctx, lhs);
+        // A shared reference does not permit mutating what it points to.
+        // The write target is reached through the borrow whenever the
+        // left-hand side implicitly dereferences a `&T` base (`r.field`,
+        // `r[0]`) or spells the dereference out (`*r`).
+        if self.writes_through_shared_reference(ctx, lhs) {
+            let name = Self::expr_name(ctx, lhs);
+            self.diag(
+                format!("cannot assign to `{name}` through a shared reference"),
+                span,
+                "E0309",
+            );
+        }
+        if let Some(lhs_place) = lhs_place.as_ref()
+            && Self::has_conflicting_place_move_borrow(ctx, lhs_place)
+        {
+            let name = Self::expr_name(ctx, lhs);
+            self.diag(
+                format!("cannot assign to `{name}` while borrowed"),
+                span,
+                "E0303",
+            );
+        }
+        // Writing through a reference (`*m = v`, `m.field = v` with
+        // `m: &mut _`) writes the referent: loans derived from the same
+        // underlying place — a shared element reference still held by a
+        // closure, say — conflict even though the assignment's own place
+        // is rooted at the reference binding. The reference's own loan
+        // family (the incoming parameter seed included) stays excluded,
+        // matching the method-call path.
+        if self.place_has_explicit_reference_deref(ctx, lhs) {
+            for target in self.reference_write_targets(ctx, lhs) {
+                self.borrow_conflicts(
+                    ctx,
+                    &target.place,
+                    BorrowKind::Mutable,
+                    &target.parents,
+                    span,
+                    lhs,
+                );
             }
         }
-        let origins = if op.is_assignment() {
-            ctx.expr_origins.get(&rhs).cloned().unwrap_or_default()
-        } else {
-            self.apply_recorded_value_use(ctx, lhs);
-            self.apply_recorded_value_use(ctx, rhs);
-            Self::deactivate_unretained(ctx, lhs, &HashSet::new());
-            Self::deactivate_unretained(ctx, rhs, &HashSet::new());
-            Origins::new()
-        };
-        ctx.expr_origins.insert(expr_id, origins);
+    }
+
+    fn move_check_assignment(
+        &mut self,
+        ctx: &mut BodyCtx<'_>,
+        lhs: ExprId,
+        value: OriginValue,
+        span: Option<TextRange>,
+    ) {
+        match ctx.body.exprs[lhs].clone() {
+            Expr::Tuple { elements } => {
+                for (index, target) in elements.into_iter().enumerate() {
+                    self.move_check_assignment(ctx, target, value.project(index), span);
+                }
+                return;
+            }
+            Expr::Struct { fields, .. } => {
+                for field in fields {
+                    if let Some(index) = self.resolve_field_index(ctx.body_id, lhs, &field.name) {
+                        self.move_check_assignment(ctx, field.value, value.project(index), span);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        let direct_binding = Self::local_assignment(ctx, lhs)
+            .filter(|(_, direct)| *direct)
+            .map(|(binding, _)| binding);
+        if let Some(binding) = direct_binding {
+            ctx.release_local_if_dead(binding, lhs);
+        }
+        self.move_check_assignment_address(ctx, lhs);
+        let lhs_place = self.place_from_expr(ctx, lhs);
+        if direct_binding.is_none()
+            && let Some(place) = &lhs_place
+            && let Some(moved) = ctx.moved_places.iter().find(|moved| {
+                moved.projections.len() < place.projections.len() && moved.is_prefix_of(place)
+            })
+        {
+            let name = Self::expr_name(ctx, lhs);
+            let extra = Self::move_site_labels(ctx, moved);
+            self.diag_with_labels(
+                format!("use of moved value: `{name}`"),
+                span,
+                "E0100",
+                &extra,
+            );
+        }
+        self.check_write(ctx, lhs, span);
+        if let Some((binding, direct)) = Self::local_assignment(ctx, lhs) {
+            let mut value = value;
+            if !direct {
+                value.origins.extend(
+                    ctx.local_origins
+                        .get(&binding)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+                value.fields.clear();
+            }
+            ctx.bind_origin_value(binding, value);
+        }
+        if let Some(lhs_place) = lhs_place {
+            if lhs_place.projections.is_empty() {
+                ctx.bindings.mark_available(&Self::expr_name(ctx, lhs));
+            }
+            // Replacing a place reinitializes all of its contained values.
+            ctx.moved_places
+                .retain(|moved| !definitely_overwrites(&lhs_place, moved));
+            ctx.moved_sites
+                .retain(|moved, _| !definitely_overwrites(&lhs_place, moved));
+        }
+    }
+
+    fn move_check_assignment_address(&mut self, ctx: &mut BodyCtx<'_>, target: ExprId) {
+        match ctx.body.exprs[target].clone() {
+            Expr::Path { .. } => {}
+            Expr::FieldAccess { base, .. } | Expr::IndexAccess { base, .. } => {
+                if matches!(
+                    self.type_result.expr_types.get(&(ctx.body_id, base)),
+                    Some(Type::Ref(..) | Type::Ptr { .. })
+                ) {
+                    self.move_check_expr(ctx, base);
+                } else {
+                    self.move_check_assignment_address(ctx, base);
+                }
+                if let Expr::IndexAccess { index, .. } = ctx.body.exprs[target] {
+                    self.move_check_expr(ctx, index);
+                    self.apply_recorded_value_use(ctx, index);
+                    self.check_trait_index_receiver_borrow(
+                        ctx,
+                        target,
+                        base,
+                        ctx.expr_range(target),
+                    );
+                }
+            }
+            Expr::Unary {
+                operand,
+                op: UnaryOp::Deref,
+            } => {
+                self.move_check_expr(ctx, operand);
+            }
+            _ => self.move_check_expr(ctx, target),
+        }
     }
 
     fn move_check_unary(
@@ -1087,28 +1171,28 @@ impl Analyzer<'_> {
         self.move_check_expr(ctx, cond);
         self.apply_recorded_value_use(ctx, cond);
         let branch_entry = ctx.move_state_snapshot();
-        let entry_origins = ctx.local_origins.clone();
+        let entry_origins = ctx.origin_snapshot();
         self.move_check_expr(ctx, then_branch);
         self.apply_recorded_value_use(ctx, then_branch);
         let then_diverges = self.always_diverges(ctx, then_branch);
         if let Some(else_branch) = else_branch {
             let then_exit = ctx.move_state_snapshot();
-            let then_origins = ctx.local_origins.clone();
+            let then_origins = ctx.origin_snapshot();
             ctx.copy_move_state_snapshot(&branch_entry);
-            ctx.local_origins = entry_origins.clone();
+            ctx.restore_local_origins(&entry_origins);
             self.move_check_expr(ctx, else_branch);
             self.apply_recorded_value_use(ctx, else_branch);
             if self.always_diverges(ctx, else_branch) {
                 // The `else` path never reaches the join, so the `then` exit
                 // stands on its own.
                 ctx.copy_move_state_snapshot(&then_exit);
-                ctx.local_origins = then_origins;
+                ctx.restore_local_origins(&then_origins);
             } else if !then_diverges {
                 ctx.merge_move_state_snapshot(&then_exit);
                 // A delayed binding assigned in both branches may hold either
                 // branch's borrow afterwards: union the branch origins so the
                 // conservative loan set survives the merge.
-                BodyCtx::merge_local_origins(ctx, &entry_origins, &then_origins);
+                ctx.merge_local_origins(&then_origins);
             }
             // `then` diverges while `else` does not: the `else` exit is already
             // the only state that reaches the join.
@@ -1119,7 +1203,10 @@ impl Analyzer<'_> {
             // otherwise `if c { return f(1); } f(2)` reports the second call as
             // a use of a moved value.
             ctx.copy_move_state_snapshot(&branch_entry);
-            ctx.local_origins = entry_origins;
+            ctx.restore_local_origins(&entry_origins);
+        } else {
+            ctx.merge_move_state_snapshot(&branch_entry);
+            ctx.merge_local_origins(&entry_origins);
         }
         let mut value = ctx.expr_origin_value(then_branch);
         if let Some(else_branch) = else_branch {
@@ -1176,6 +1263,85 @@ impl Analyzer<'_> {
         }
     }
 
+    /// Recognize consumption in a strict countdown, as in array::IntoIter.
+    /// The counter is a local usize used only for the guard, decrement and
+    /// subscript. No other statement can reset it or read an earlier element.
+    fn countdown_move(&self, ctx: &BodyCtx<'_>, condition: ExprId, body: ExprId) -> Option<Place> {
+        let exprs = &ctx.body.exprs;
+        let Expr::Binary {
+            lhs: guard,
+            op: BinaryOp::Gt,
+            rhs: zero,
+        } = exprs[condition]
+        else {
+            return None;
+        };
+        let Expr::Path {
+            resolved: Some(ResolvedName::PatternBinding(counter)),
+            ..
+        } = exprs[guard]
+        else {
+            return None;
+        };
+        let Expr::Block { stmts, tail: None } = &exprs[body] else {
+            return None;
+        };
+        let [first, second] = stmts.as_slice() else {
+            return None;
+        };
+        let Stmt::Expr { expr: decrement } = ctx.body.stmts[*first] else {
+            return None;
+        };
+        let Expr::Binary {
+            lhs,
+            op: BinaryOp::SubAssign,
+            rhs: one,
+        } = exprs[decrement]
+        else {
+            return None;
+        };
+        let Stmt::Expr { expr: consume } = ctx.body.stmts[*second] else {
+            return None;
+        };
+        let Expr::Call { callee, args, .. } = &exprs[consume] else {
+            return None;
+        };
+        let [element] = args.as_slice() else {
+            return None;
+        };
+        let Expr::IndexAccess { base, index } = exprs[*element] else {
+            return None;
+        };
+        let array = self.place_from_expr(ctx, base)?;
+        let receiver = match exprs[*callee] {
+            Expr::FieldAccess { base, .. } => base,
+            _ => *callee,
+        };
+        let is_counter = |id| {
+            matches!(
+                exprs[id],
+                Expr::Path { resolved: Some(ResolvedName::PatternBinding(binding)), .. }
+                    if binding == counter
+            )
+        };
+        if !matches!(exprs[zero], Expr::IntLiteral { value: 0, .. })
+            || !matches!(exprs[one], Expr::IntLiteral { value: 1, .. })
+            || !matches!(
+                self.type_result.expr_types.get(&(ctx.body_id, guard)),
+                Some(Type::Int(ty::IntTy::Usize))
+            )
+            || !matches!(exprs[receiver], Expr::Path { .. })
+            || !array.projections.is_empty()
+            || self.place_from_expr(ctx, receiver).as_ref() == Some(&array)
+            || !is_counter(lhs)
+            || !is_counter(index)
+            || exprs.iter().filter(|(id, _)| is_counter(*id)).count() != 3
+        {
+            return None;
+        }
+        Some(array.index(None))
+    }
+
     fn move_check_while(&mut self, ctx: &mut BodyCtx<'_>, expr_id: ExprId) {
         let Expr::While { condition, body } = ctx.body.exprs[expr_id] else {
             unreachable!("expected while expression");
@@ -1190,8 +1356,15 @@ impl Analyzer<'_> {
         self.apply_recorded_value_use(ctx, body);
         let mut loop_head = loop_entry.clone();
         let mut loop_exit = ctx.clone();
+        let countdown = self.countdown_move(ctx, condition, body);
         loop {
             let mut next_head = loop_head.clone();
+            // Only the backedge sees a fresh element. The final pass still
+            // records the move, so using the array after the loop is rejected.
+            if let Some(place) = &countdown {
+                loop_exit.moved_places.remove(place);
+                loop_exit.moved_sites.remove(place);
+            }
             next_head.merge_loop_head_move_state_from(&loop_exit);
             if next_head.same_move_state(&loop_head) {
                 break;
@@ -1211,10 +1384,15 @@ impl Analyzer<'_> {
         let mut final_iteration = loop_head.clone();
         self.move_check_expr(&mut final_iteration, condition);
         self.apply_recorded_value_use(&mut final_iteration, condition);
+        // The condition may be false before any body statement executes.
+        let skipped = final_iteration.move_state_snapshot();
+        let skipped_origins = final_iteration.origin_snapshot();
         self.push_loop_frames();
         self.move_check_expr(&mut final_iteration, body);
         self.pop_loop_frames();
         self.apply_recorded_value_use(&mut final_iteration, body);
+        final_iteration.merge_move_state_snapshot(&skipped);
+        final_iteration.merge_local_origins(&skipped_origins);
         *ctx = final_iteration;
     }
 
@@ -1358,6 +1536,7 @@ impl Analyzer<'_> {
         final_iteration.pop_scope();
         *ctx = final_iteration;
         ctx.copy_move_state_from(&loop_head);
+        ctx.merge_local_origins(&loop_head.origin_snapshot());
         ctx.pop_scope();
     }
 
@@ -1381,16 +1560,12 @@ impl Analyzer<'_> {
             // non-Copy value is still rejected.
             self.apply_recorded_value_use(ctx, scrutinee);
         }
-        let base_bindings = ctx.bindings.clone();
-        let base_moved_places = ctx.moved_places.clone();
-        let base_moved_sites = ctx.moved_sites.clone();
-        let mut merged_bindings = base_bindings.clone();
-        let mut merged_moved_places = base_moved_places.clone();
-        let mut merged_moved_sites = base_moved_sites.clone();
+        let entry = ctx.move_state_snapshot();
+        let entry_origins = ctx.origin_snapshot();
+        let mut exits = Vec::new();
         for arm in &arms {
-            ctx.bindings.clone_from(&base_bindings);
-            ctx.moved_places.clone_from(&base_moved_places);
-            ctx.moved_sites.clone_from(&base_moved_sites);
+            ctx.copy_move_state_snapshot(&entry);
+            ctx.restore_local_origins(&entry_origins);
             self.check_pattern_move_from_drop(ctx, arm.pat, &scrutinee_ty);
             self.check_explicit_reference_pattern_move(ctx, arm.pat);
             ctx.push_scope();
@@ -1441,14 +1616,19 @@ impl Analyzer<'_> {
             // guarded arm is safe to skip for the same reason: when the guard
             // fails the body never ran.
             if !self.always_diverges(ctx, arm.body) {
-                merged_bindings.merge_moved_from(&ctx.bindings);
-                merged_moved_places.extend(ctx.moved_places.iter().cloned());
-                merged_moved_sites.extend(ctx.moved_sites.clone());
+                exits.push((ctx.move_state_snapshot(), ctx.origin_snapshot()));
             }
         }
-        ctx.bindings = merged_bindings;
-        ctx.moved_places = merged_moved_places;
-        ctx.moved_sites = merged_moved_sites;
+        // An exhaustive match has no implicit fall-through. Only arms
+        // reaching the join contribute moves and held references.
+        if let Some((first, origins)) = exits.first() {
+            ctx.copy_move_state_snapshot(first);
+            ctx.restore_local_origins(origins);
+            for (state, origins) in &exits[1..] {
+                ctx.merge_move_state_snapshot(state);
+                ctx.merge_local_origins(origins);
+            }
+        }
         let mut value = OriginValue::default();
         for arm in &arms {
             value.merge(ctx.expr_origin_value(arm.body));
@@ -1732,7 +1912,9 @@ impl Analyzer<'_> {
                     let bindings = ctx.bindings.clone();
                     let moved_places = ctx.moved_places.clone();
                     let moved_sites = ctx.moved_sites.clone();
+                    let origins = ctx.origin_snapshot();
                     self.move_check_expr(ctx, *else_);
+                    ctx.restore_local_origins(&origins);
                     ctx.bindings = bindings;
                     ctx.moved_places = moved_places;
                     ctx.moved_sites = moved_sites;
@@ -1921,19 +2103,12 @@ impl Analyzer<'_> {
             );
             return;
         }
-        // Record the expression move unconditionally so MIR clears the
-        // element's drop flag, but only track the place statically for
-        // pattern-rooted locals: a runtime index on a parameter cannot be
-        // told apart from a different index, and standard-library shift
-        // loops move and re-read neighbouring elements in one pass.
-        if matches!(place.root, hir::place::PlaceRoot::Pattern(_))
-            || !place_has_wildcard_index(&place)
-        {
-            ctx.moved_places.insert(place.clone());
-            let span = ctx.expr_range(expr_id);
-            let desc = "value moved here".to_string();
-            ctx.moved_sites.insert(place, (span, desc));
-        }
+        // An owned array element can move out of a parameter just as it
+        // can move out of a local, including when the index is dynamic.
+        ctx.moved_places.insert(place.clone());
+        let span = ctx.expr_range(expr_id);
+        ctx.moved_sites
+            .insert(place, (span, "value moved here".into()));
         self.result.moved_exprs.insert((ctx.body_id, expr_id));
     }
 
@@ -2347,6 +2522,14 @@ impl Analyzer<'_> {
                 Some(base_place.field(idx))
             }
             Expr::IndexAccess { base, index } => {
+                // A raw pointer indexes a separate allocation. Moving the
+                // pointee does not partially move the pointer or its owner.
+                if matches!(
+                    self.type_result.expr_types.get(&(ctx.body_id, *base)),
+                    Some(Type::Ptr { .. })
+                ) {
+                    return None;
+                }
                 let base_place = self.place_from_expr(ctx, *base)?;
                 let idx = match &ctx.body.exprs[*index] {
                     Expr::IntLiteral { value, .. } => usize::try_from(*value).ok(),
@@ -4208,79 +4391,43 @@ impl<'a> BodyCtx<'a> {
         self.moved_sites.extend(snapshot.moved_sites.clone());
     }
 
-    /// Merges two branch exits' `local_origins`: for every binding whose
-    /// origins differ from the branch entry, keep the union of both branches
-    /// and re-activate the unioned loans. A binding assigned a borrow in
-    /// either branch may hold that borrow after the `if`, so loans from both
-    /// branches must stay live and conflicting.
-    fn merge_local_origins(
-        ctx: &mut BodyCtx<'_>,
-        entry: &HashMap<PatternBindingId, Origins>,
-        other: &HashMap<PatternBindingId, Origins>,
-    ) {
-        let current = ctx.local_origins.clone();
-        let mut merged: HashMap<PatternBindingId, Origins> = HashMap::new();
-        let mut bindings = current
-            .keys()
-            .chain(other.keys())
-            .copied()
-            .collect::<Vec<_>>();
-        bindings.sort_unstable_by_key(|id| id.field.map_or(0, |index| index + 1));
-        bindings.dedup_by(|a, b| a.pattern == b.pattern && a.field == b.field);
-        bindings.dedup();
-        for binding in bindings {
-            let entry_origins = entry.get(&binding);
-            let mut origins = current.get(&binding).cloned().unwrap_or_default();
-            let other_origins = other.get(&binding).cloned().unwrap_or_default();
-            if entry_origins == Some(&origins) && entry_origins == Some(&other_origins) {
-                continue;
+    /// Include delayed bindings and per-field provenance. Restoring only the
+    /// root map leaves the loans held by an overwritten reference inactive.
+    fn origin_snapshot(&self) -> HashMap<PatternBindingId, OriginValue> {
+        self.binding_scopes
+            .iter()
+            .filter(|(_, depth)| **depth <= self.scope_depth)
+            .map(|(&id, _)| (id, self.local_origin_value(id)))
+            .collect()
+    }
+
+    fn restore_local_origins(&mut self, snapshot: &HashMap<PatternBindingId, OriginValue>) {
+        for (&binding, value) in snapshot {
+            if self.local_origin_value(binding) != *value {
+                self.bind_origin_value(binding, value.clone());
             }
-            origins.extend(other_origins);
-            if origins.is_empty() {
-                continue;
-            }
-            let declared = ctx
-                .binding_scopes
-                .get(&binding)
-                .copied()
-                .unwrap_or(ctx.scope_depth);
-            for origin in &origins {
-                if let Some(record) = ctx.loans.get_mut(&origin.loan) {
-                    record.holders.insert(binding);
-                    record.scope_depth = record.scope_depth.min(declared);
-                    // Re-activate only loans whose scope still covers the
-                    // current depth; a loan from a deeper, already-popped
-                    // scope (e.g. a match arm binding) stays deactivated.
-                    if record.scope_depth <= ctx.scope_depth {
-                        record.active = true;
-                    }
-                }
-            }
-            merged.insert(binding, origins);
-        }
-        for (binding, origins) in merged {
-            ctx.local_origins.insert(binding, origins);
         }
     }
 
-    // ponytail: wildcard moves are checked within an iteration and reset on
-    // backedges for array IntoIterator; per-slot initialization would allow
-    // rejecting repeated dynamic-index moves across iterations as well.
+    fn merge_local_origins(&mut self, other: &HashMap<PatternBindingId, OriginValue>) {
+        for (&binding, value) in other {
+            let mut current = self.local_origin_value(binding);
+            if current != *value {
+                current.merge(value.clone());
+                self.bind_origin_value(binding, current);
+            }
+        }
+    }
+
     fn merge_loop_head_move_state_from(&mut self, other: &Self) {
         self.bindings.merge_moved_from(&other.bindings);
-        self.moved_places.extend(
+        self.moved_places.extend(other.moved_places.iter().cloned());
+        self.moved_sites.extend(
             other
-                .moved_places
+                .moved_sites
                 .iter()
-                .filter(|place| !place_has_wildcard_index(place))
-                .cloned(),
+                .map(|(place, site)| (place.clone(), site.clone())),
         );
-        let filtered = other
-            .moved_sites
-            .iter()
-            .filter(|(place, _)| !place_has_wildcard_index(place));
-        self.moved_sites
-            .extend(filtered.map(|(place, site)| (place.clone(), site.clone())));
         self.next_loan = other.next_loan;
         self.backedge_reset_loans
             .extend(&other.backedge_reset_loans);
@@ -4641,12 +4788,15 @@ fn discard_reset_origins(value: &mut OriginValue, reset: &HashSet<LoanId>) {
     }
 }
 
-/// True when the place contains a runtime (wildcard) array index projection.
-fn place_has_wildcard_index(place: &Place) -> bool {
-    place
-        .projections
-        .iter()
-        .any(|projection| matches!(projection, hir::place::Projection::Index(None)))
+/// An unknown element may alias a moved element, but only an exact
+/// projection (or replacing the entire array) proves reinitialization.
+fn definitely_overwrites(target: &Place, moved: &Place) -> bool {
+    target.root == moved.root
+        && moved.projections.starts_with(&target.projections)
+        && !target
+            .projections
+            .iter()
+            .any(|p| matches!(p, hir::place::Projection::Index(None)))
 }
 
 /// The place expression behind an explicit `&`/`&mut`, when there is one.

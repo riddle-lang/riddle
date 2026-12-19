@@ -1224,6 +1224,12 @@ pub fn compile(source: &str) -> CompileResult {
     compile_with_options(source, CompileOptions::default())
 }
 
+/// Compiles a REPL program whose top-level statements can be resumed.
+#[must_use]
+pub fn compile_for_repl(source: &str, user_path: &str) -> CompileResult {
+    compile_for_vm(source, user_path, PipelineDepth::Repl)
+}
+
 /// Compiles like [`compile`] and, when a MIR module is produced, maps panic
 /// sites back to `user_path` (rewritten through standard-macro expansion)
 /// and the appended std region — the source files the interpreter needs to
@@ -1234,13 +1240,20 @@ pub fn compile(source: &str) -> CompileResult {
 /// is the machine this result runs on: a host of a different width must not
 /// make a representable value look like an out-of-range literal. Codegen for a
 /// C target instead narrows this to the target's `size_t` (`--target`).
+#[must_use]
 pub fn compile_for_interpretation(source: &str, user_path: &str) -> CompileResult {
-    let mut result = compile_with_options(
+    compile_for_vm(source, user_path, PipelineDepth::Build)
+}
+
+fn compile_for_vm(source: &str, user_path: &str, depth: PipelineDepth) -> CompileResult {
+    let mut result = run_pipeline(
         source,
         CompileOptions {
             pointer_width_bits: 64,
             ..CompileOptions::default()
         },
+        true,
+        depth,
     );
     for file in &mut result.source_files {
         if file.path == USER_SOURCE_PATH {
@@ -1445,6 +1458,7 @@ enum PipelineDepth {
     Infer,
     Check,
     Build,
+    Repl,
 }
 
 struct PackageInputs<'a> {
@@ -1752,7 +1766,12 @@ fn run_pipeline_with_state_cancellable_and_names(
     let parse_errors = parse_errors_for_source(parse, options.use_std, user_source);
 
     // Editor queries need the recovered tree while the user is still typing.
-    if !parse_errors.is_empty() && matches!(depth, PipelineDepth::Check | PipelineDepth::Build) {
+    if !parse_errors.is_empty()
+        && matches!(
+            depth,
+            PipelineDepth::Check | PipelineDepth::Build | PipelineDepth::Repl
+        )
+    {
         return Some(parse_failure(parse_errors));
     }
 
@@ -1863,17 +1882,19 @@ fn run_pipeline_with_state_cancellable_and_names(
     );
 
     // 7. Lower HIR → MIR
-    let mut mir_module = (success && depth == PipelineDepth::Build).then(|| {
-        mir::lower_hir(
-            &hir,
-            source,
-            &type_result,
-            &escape_result,
-            &analysis.moved_exprs,
-            gc_enabled,
-            package.names,
-        )
-    });
+    let mut mir_module = (success && matches!(depth, PipelineDepth::Build | PipelineDepth::Repl))
+        .then(|| {
+            mir::lower::lower_hir_for_repl(
+                &hir,
+                source,
+                &type_result,
+                &escape_result,
+                &analysis.moved_exprs,
+                gc_enabled,
+                package.names,
+                depth == PipelineDepth::Repl,
+            )
+        });
     if let Some(module) = &mir_module {
         analysis_diagnostics.extend(module.diagnostics.clone());
         if module

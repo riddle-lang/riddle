@@ -1493,7 +1493,7 @@ fn try_requires_result_operand() {
 fn std_supports_float_remainder_and_scalar_protocols() {
     let result = compile(
         r#"
-            fun main() -> f64 {
+            fun remainder() -> f64 {
                 let value: i64 = 42;
                 let flag = true;
                 print!("{}", value);
@@ -1905,7 +1905,7 @@ fn std_clone_and_comparison_methods_are_callable() {
 fn std_operator_trait_methods_emit_native_c_without_wrappers() {
     let result = compile(
         r"
-            fun main() -> i64 {
+            fun calculate() -> i64 {
                 let mut value: i64 = 64i64;
                 let added = value.add(2i64);
                 let subtracted = added.sub(1i64);

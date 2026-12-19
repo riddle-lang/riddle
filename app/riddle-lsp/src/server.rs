@@ -2238,7 +2238,7 @@ impl Backend {
                         &docs,
                         compile_options,
                         &mut sessions,
-                        &cancelled,
+                        cancelled,
                     )
                 }));
                 if let Ok(published) = result {

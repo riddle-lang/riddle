@@ -400,10 +400,11 @@ fn build_analysis(
                 BuildArtifact::Executable { .. } => true,
             })
         };
+        let cache_files = library_cache_files(&analysis.library_types, target_name, triple);
         if source_is_fresh
-            && object.is_file()
-            && archive.is_file()
-            && library_outputs_exist(&analysis.library_types, &build_dir, target_name, triple)
+            && cache_files
+                .iter()
+                .all(|file| build_dir.join(file).is_file())
             && dependencies_present()
         {
             println!("clue: fresh library `{target_name}`");
@@ -416,11 +417,10 @@ fn build_analysis(
         // library when its fingerprint matches, or publish the fresh build
         // so other projects can reuse it.
         let cache_entry = build_cache_entry(root, triple, profile).map(|dir| dir.join(&hash));
-        let restored = cache_entry.as_ref().is_some_and(|entry| {
-            restore_cached_library(entry, &build_dir, target_name)
-                && library_outputs_exist(&analysis.library_types, &build_dir, target_name, triple)
-                && dependencies_present()
-        });
+        let restored = dependencies_present()
+            && cache_entry
+                .as_ref()
+                .is_some_and(|entry| restore_cached_library(entry, &build_dir, &cache_files));
         if restored {
             atomic_write(&hash_path, hash.as_bytes())?;
             println!("clue: cached library `{target_name}`");
@@ -445,7 +445,7 @@ fn build_analysis(
         )?;
         atomic_write(&hash_path, hash.as_bytes())?;
         if let Some(entry) = &cache_entry {
-            publish_cached_library(entry, &build_dir, target_name);
+            publish_cached_library(entry, &build_dir, &cache_files);
         }
         println!("clue: built library `{target_name}`");
         return Ok(BuildArtifact::Library {
@@ -603,22 +603,6 @@ fn library_links(
         BuildArtifact::Executable { .. } => Vec::new().into_iter(),
     }))
     .collect()
-}
-
-fn library_outputs_exist(
-    library_types: &[crate::model::LibraryType],
-    build_dir: &Path,
-    target_name: &str,
-    triple: TargetTriple,
-) -> bool {
-    (!library_types.contains(&crate::model::LibraryType::StaticLib)
-        || build_dir
-            .join(static_library_name(target_name, triple))
-            .is_file())
-        && (!library_types.contains(&crate::model::LibraryType::Cdylib)
-            || build_dir
-                .join(shared_library_name(target_name, triple))
-                .is_file())
 }
 
 fn static_library_name(name: &str, target: TargetTriple) -> String {
@@ -1414,57 +1398,80 @@ fn build_cache_entry(root: &Path, triple: TargetTriple, profile: BuildProfile) -
     })
 }
 
-/// Copies every `{name}.*` build artifact (excluding fingerprints) from a
-/// cache entry into the project's build directory.
-fn restore_cached_library(entry: &Path, build_dir: &Path, name: &str) -> bool {
-    let Ok(entries) = fs::read_dir(entry) else {
-        return false;
-    };
-    let mut restored = false;
-    for file in entries.flatten() {
-        let owned_name = file.file_name().to_string_lossy().into_owned();
-        let file_name = owned_name.as_str();
-        if !file_name.starts_with(&format!("{name}.")) || file_name.ends_with(".hash") {
-            continue;
-        }
-        let Ok(bytes) = fs::read(file.path()) else {
-            return false;
-        };
-        if atomic_write(&build_dir.join(file_name), &bytes).is_err() {
-            return false;
-        }
-        restored = true;
+fn library_cache_files(
+    library_types: &[crate::model::LibraryType],
+    name: &str,
+    triple: TargetTriple,
+) -> Vec<String> {
+    let mut files = vec![
+        format!("{name}.{}", if triple.is_windows() { "obj" } else { "o" }),
+        format!("{name}.rlib"),
+        format!("{name}.rmeta"),
+    ];
+    if library_types.contains(&crate::model::LibraryType::StaticLib) {
+        files.push(static_library_name(name, triple));
     }
-    restored
+    if library_types.contains(&crate::model::LibraryType::Cdylib) {
+        files.push(shared_library_name(name, triple));
+    }
+    files
 }
 
-/// Publishes a freshly built library's artifacts into the global cache.
-/// Cache failures are non-fatal: the build itself already succeeded.
-fn publish_cached_library(entry: &Path, build_dir: &Path, name: &str) {
-    let Ok(entries) = fs::read_dir(build_dir) else {
-        return;
-    };
-    let Ok(_) = fs::create_dir_all(entry) else {
-        return;
-    };
-    for file in entries.flatten() {
-        let owned_name = file.file_name().to_string_lossy().into_owned();
-        let file_name = owned_name.as_str();
-        if !file_name.starts_with(&format!("{name}."))
-            || file_name.ends_with(".hash")
-            || file_name.starts_with(".tmp-")
-        {
-            continue;
+fn artifact_digest(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}
+
+/// Restores only entries whose completion manifest covers every required file.
+fn restore_cached_library(entry: &Path, build_dir: &Path, files: &[String]) -> bool {
+    let restore = || -> anyhow::Result<()> {
+        let _guard = crate::lock::FileGuard::acquire(&entry.join("guard"))?;
+        let manifest: Vec<(String, String)> =
+            serde_json::from_slice(&fs::read(entry.join("complete.json"))?)?;
+        // Validate the entire entry before replacing any local artifact.
+        let mut artifacts = Vec::new();
+        for name in files {
+            let expected = manifest
+                .iter()
+                .find(|(file, _)| file == name)
+                .context("cache artifact missing from manifest")?;
+            let bytes = fs::read(entry.join(name))?;
+            anyhow::ensure!(
+                artifact_digest(&bytes) == expected.1,
+                "cache artifact checksum mismatch"
+            );
+            artifacts.push((name, bytes));
         }
-        let Ok(bytes) = fs::read(file.path()) else {
-            continue;
-        };
-        let target = entry.join(file_name);
-        let temp = entry.join(format!(".{file_name}.tmp-{}", std::process::id()));
-        if fs::write(&temp, &bytes).is_ok() {
-            let _ = crate::lock::replace_file(&temp, &target);
+        for (name, bytes) in artifacts {
+            atomic_write(&build_dir.join(name), &bytes)?;
         }
-    }
+        Ok(())
+    };
+    restore().is_ok()
+}
+
+/// Publishes the completion manifest last while holding the entry lock.
+/// Cache failures leave the successful local build available.
+fn publish_cached_library(entry: &Path, build_dir: &Path, files: &[String]) {
+    let publish = || -> anyhow::Result<()> {
+        fs::create_dir_all(entry)?;
+        let _guard = crate::lock::FileGuard::acquire(&entry.join("guard"))?;
+        let marker = entry.join("complete.json");
+        match fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut manifest = Vec::new();
+        for name in files {
+            let bytes = fs::read(build_dir.join(name))?;
+            manifest.push((name.clone(), artifact_digest(&bytes)));
+            atomic_write(&entry.join(name), &bytes)?;
+        }
+        atomic_write(&marker, &serde_json::to_vec(&manifest)?)?;
+        Ok(())
+    };
+    let _ = publish();
 }
 
 #[cfg(test)]
@@ -1509,5 +1516,86 @@ mod tests {
                 .iter()
                 .any(|argument| argument == "--target=i686-pc-windows-msvc")
         );
+    }
+
+    #[test]
+    fn cache_includes_requested_native_outputs() {
+        use crate::model::LibraryType::{Cdylib, StaticLib};
+        let kinds = [Cdylib, StaticLib];
+        for (target, object, archive, shared) in [
+            (TargetTriple::I686PcWindowsMsvc, "x.obj", "x.lib", "x.dll"),
+            (
+                TargetTriple::I686UnknownLinuxGnu,
+                "x.o",
+                "libx.a",
+                "libx.so",
+            ),
+            (
+                TargetTriple::Aarch64AppleDarwin,
+                "x.o",
+                "libx.a",
+                "libx.dylib",
+            ),
+        ] {
+            assert_eq!(
+                library_cache_files(&kinds, "x", target),
+                [object, "x.rlib", "x.rmeta", archive, shared]
+            );
+        }
+    }
+
+    #[test]
+    fn cache_restores_only_complete_consistent_artifact_sets() {
+        let root = env::temp_dir().join(format!(
+            "clue-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let entry = root.join("entry");
+        let build = root.join("build");
+        let dest = root.join("dest");
+        fs::create_dir_all(&build).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        let files = library_cache_files(&[], "x", TargetTriple::I686UnknownLinuxGnu);
+        for name in &files {
+            fs::write(build.join(name), name).unwrap();
+        }
+        let publish = || publish_cached_library(&entry, &build, &files);
+        let restore = || restore_cached_library(&entry, &dest, &files);
+        publish();
+        assert!(restore());
+        for name in &files {
+            assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), *name);
+        }
+        fs::write(dest.join("x.o"), "existing").unwrap();
+        for name in &files {
+            fs::remove_file(entry.join(name)).unwrap();
+            assert!(!restore());
+            publish();
+            fs::write(entry.join(name), "corrupt").unwrap();
+            assert!(!restore());
+            assert_eq!(fs::read_to_string(dest.join("x.o")).unwrap(), "existing");
+            publish();
+        }
+        fs::remove_file(build.join("x.rmeta")).unwrap();
+        publish();
+        assert!(!entry.join("complete.json").exists());
+        assert!(!restore());
+        fs::write(build.join("x.rmeta"), "x.rmeta").unwrap();
+        publish();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..4 {
+                    publish();
+                }
+            });
+            for _ in 0..4 {
+                assert!(restore());
+            }
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 }

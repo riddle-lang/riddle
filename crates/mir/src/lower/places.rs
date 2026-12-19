@@ -435,7 +435,11 @@ impl LowerCtx<'_> {
                 &mut bound,
             );
         }
-        self.disarm_moved_let_source(builder, body, init, &bound);
+        // Copying a scalar field out of a Drop owner does not transfer the
+        // enclosing value's destructor to the new binding.
+        if storage.needs_drop {
+            self.disarm_moved_let_source(builder, body, init, &bound);
+        }
         for (id, projection) in bound {
             let owned = slots
                 .iter()
@@ -467,10 +471,11 @@ impl LowerCtx<'_> {
                     ..
                 } => {
                     let id = *id;
+                    projection.reverse();
                     return self
                         .storage_bindings
                         .contains(&id)
-                        .then(|| (CaptureSource::Pattern(id), projection.clone()));
+                        .then_some((CaptureSource::Pattern(id), projection));
                 }
                 Expr::FieldAccess { base, field } => {
                     let index = self.resolve_field_index(*base, field);
@@ -560,12 +565,12 @@ impl LowerCtx<'_> {
             pattern: pat,
             field: None,
         };
-        let value = if escapes {
+        let value = if escapes && !self.in_repl_main() {
             let ptr = self.reference_storage(builder, self.let_storage_type(body, init, &value_ty));
             self.initialize_let_storage(builder, param_values, body, init, ptr);
             self.storage_bindings.insert(root);
             ptr
-        } else if delayed || is_mut || needs_address || needs_drop {
+        } else if delayed || is_mut || needs_address || needs_drop || self.in_repl_main() {
             let ptr = builder.alloca(self.let_storage_type(body, init, &value_ty));
             self.initialize_let_storage(builder, param_values, body, init, ptr);
             self.storage_bindings.insert(root);
@@ -887,9 +892,13 @@ impl LowerCtx<'_> {
         let needs_address = self
             .current_body
             .is_some_and(|body_id| self.analysis.local_needs_address(body_id, id));
-        let place = if escapes {
+        let place = if escapes && !self.in_repl_main() {
             Some(self.reference_storage(builder, self.convert_type(value_ty)))
-        } else if is_mut || needs_address || self.type_needs_drop(value_ty, 0) {
+        } else if is_mut
+            || needs_address
+            || self.type_needs_drop(value_ty, 0)
+            || self.in_repl_main()
+        {
             Some(builder.alloca(self.convert_type(value_ty)))
         } else {
             None

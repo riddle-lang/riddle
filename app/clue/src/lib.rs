@@ -1115,6 +1115,11 @@ fn analyze_project_with_session_cancellable<S: BuildHasher>(
         return Ok(None);
     }
     let package = session.load(path, overlays)?;
+    let mut options = options;
+    if package.build_target.is_some() || std::env::var_os("RIDDLE_TARGET").is_some() {
+        options.pointer_width_bits =
+            target::resolve(None, package.build_target.as_deref())?.pointer_width_bits();
+    }
     if let Some(analysis) = session.cached_analysis(options, depth) {
         return Ok(Some(analysis));
     }
@@ -1233,6 +1238,7 @@ fn analysis_fingerprint<S: BuildHasher>(
     use std::hash::Hash as _;
     path.hash(&mut hasher);
     options.use_std.hash(&mut hasher);
+    options.pointer_width_bits.hash(&mut hasher);
     let mut entries = overlays
         .iter()
         .map(|(path, source)| (normalized_path(path.as_path()), source))

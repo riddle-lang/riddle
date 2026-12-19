@@ -116,15 +116,19 @@ fn run_file(args: RunArgs) -> ExitCode {
     let module = result.mir_module.expect("successful compile produced MIR");
     // A program without `main` would otherwise die inside the interpreter
     // with a bare internal error; report it like the C backend does.
-    if !module
+    let Some(main) = module
         .functions
         .values()
-        .any(|function| function.name == "main")
-    {
+        .find(|function| function.name == "main")
+    else {
         eprintln!(
             "error[E0401]: no `main` function found in the entry package
   = help: define `fun main() -> i32 {{ ... }}` as the program entry"
         );
+        return ExitCode::from(1);
+    };
+    if let Err(message) = main.validate_entry() {
+        eprintln!("riddle run: {message}");
         return ExitCode::from(1);
     }
     // Panic sites map back to the source file (through standard-macro
@@ -146,7 +150,7 @@ fn run_file(args: RunArgs) -> ExitCode {
     let mut stderr = io::stderr();
     let _ = stderr.write_all(&outcome.stderr);
     match &outcome.result {
-        Ok(code) => ExitCode::from((*code).max(0) as u8),
+        Ok(code) => ExitCode::from(*code as u8),
         Err(trap) => {
             let mut rendered = Vec::new();
             trap.render(&mut rendered);
@@ -167,7 +171,16 @@ fn run_repl(_args: ReplArgs) -> ExitCode {
     };
     let mut session = Session::new();
     println!("Riddle REPL — type :help for commands, :quit to exit");
-    match read_and_eval(&mut editor, &mut session) {
+    let flow = read_and_eval(&mut editor, &mut session);
+    match session.finish() {
+        Ok(output) => print!("{output}"),
+        Err(
+            repl::Reject::Diagnostics(text)
+            | repl::Reject::Runtime(text)
+            | repl::Reject::Internal(text),
+        ) => print!("{text}"),
+    }
+    match flow {
         Flow::Quit | Flow::Eof => ExitCode::SUCCESS,
     }
 }

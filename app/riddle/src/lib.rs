@@ -1,10 +1,8 @@
-//! Riddle tool driver: `riddle fmt`, `riddle run`, and `riddle repl`.
+//! Riddle tool driver for `riddle fmt`, `riddle run`, and `riddle repl`.
 //!
-//! The REPL evaluates a journal of statements by recompiling and
-//! re-interpreting the whole session each time: definitions accumulate as
-//! top-level items, `let` lines accumulate inside a generated `main`, and
-//! each expression line is appended as a `println!("{:?}", expr)` tail.
-//! Side effects therefore replay on every evaluation; `:reset` starts a
-//! fresh session.
+//! The REPL recompiles accepted source for static checks and resumes its
+//! interpreter frame for each new statement. Bindings initialize immediately
+//! and retain their values until reset or session end. Runtime traps clear
+//! bindings and preserve definitions.
 
 pub mod repl;

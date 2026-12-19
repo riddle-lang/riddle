@@ -970,11 +970,32 @@ impl LowerCtx<'_> {
         statements: &[hir::body::StmtId],
         tail: Option<ExprId>,
     ) -> Value {
+        let checkpoints = self.in_repl_main() && input.body.root_block == input.expr_id;
         self.drop_scopes.push(Vec::new());
         for &statement in statements {
             self.lower_stmt(builder, input.param_values, input.body, statement);
             if !builder.needs_return() {
                 break;
+            }
+            if checkpoints {
+                let block = builder.func.new_block();
+                builder.set_branch(block);
+                builder.switch_to_block(block);
+                use crate::func::ReplSlot;
+                let mut values = self
+                    .scope_map
+                    .iter()
+                    .map(|(&id, &value)| (ReplSlot::Binding(id), value))
+                    .collect::<Vec<_>>();
+                // Include anonymous owners too, e.g. a wildcard let.
+                for (index, slot) in self.drop_scopes.last().into_iter().flatten().enumerate() {
+                    values.push((ReplSlot::DropPlace(index), slot.place));
+                    values.push((ReplSlot::DropFlag(index), slot.flag));
+                }
+                builder
+                    .func
+                    .repl_checkpoints
+                    .push(crate::func::ReplCheckpoint { block, values });
             }
         }
         let result = if builder.needs_return() {
@@ -1227,27 +1248,45 @@ impl LowerCtx<'_> {
         fields: &[hir::body::StructExprField],
         resolved: Option<&ResolvedName>,
     ) -> Value {
-        if let Some(ResolvedName::EnumVariant(enum_id, variant)) = resolved {
-            let expressions = match &self.hir.item_tree.enums[*enum_id].variants[*variant].kind {
-                hir::item_tree::HirVariantKind::Struct(expected_fields) => expected_fields
+        let expressions = fields.iter().map(|field| field.value).collect::<Vec<_>>();
+        let values = self.lower_expr_sequence(
+            builder,
+            input.param_values,
+            input.body,
+            input.expr_id,
+            0,
+            &expressions,
+        );
+        // Evaluate in source order, then arrange the aggregate in declaration order.
+        let names = match resolved {
+            Some(ResolvedName::EnumVariant(enum_id, variant)) => {
+                match &self.hir.item_tree.enums[*enum_id].variants[*variant].kind {
+                    hir::item_tree::HirVariantKind::Struct(layout) => layout
+                        .iter()
+                        .map(|field| field.name.clone())
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                }
+            }
+            _ => match input.tc_type {
+                Some(type_checker::Type::Struct(id, _)) => self.hir.item_tree.structs[*id]
+                    .fields
                     .iter()
-                    .filter_map(|expected| {
-                        fields
-                            .iter()
-                            .find(|field| field.name == expected.name)
-                            .map(|field| field.value)
-                    })
+                    .map(|field| field.name.clone())
                     .collect(),
-                _ => Vec::new(),
-            };
-            let values = self.lower_expr_sequence(
-                builder,
-                input.param_values,
-                input.body,
-                input.expr_id,
-                0,
-                &expressions,
-            );
+                _ => fields.iter().map(|field| field.name.clone()).collect(),
+            },
+        };
+        let values = names
+            .iter()
+            .filter_map(|name| {
+                fields
+                    .iter()
+                    .position(|field| field.name == *name)
+                    .map(|index| values[index])
+            })
+            .collect();
+        if let Some(ResolvedName::EnumVariant(enum_id, variant)) = resolved {
             self.lower_enum_variant_value(
                 builder,
                 *enum_id,
@@ -1256,15 +1295,6 @@ impl LowerCtx<'_> {
                 input.mir_type.clone(),
             )
         } else {
-            let expressions = fields.iter().map(|field| field.value).collect::<Vec<_>>();
-            let values = self.lower_expr_sequence(
-                builder,
-                input.param_values,
-                input.body,
-                input.expr_id,
-                0,
-                &expressions,
-            );
             builder.struct_value(values, input.mir_type.clone())
         }
     }

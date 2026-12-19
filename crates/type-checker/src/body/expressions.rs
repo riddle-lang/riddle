@@ -918,7 +918,7 @@ impl TypeChecker<'_> {
             self.expect_sized_value(&lhs_ty, span);
             let rhs_ty = self.check_expr_expected(ctx, rhs, &lhs_ty);
             self.expect_assignable(&lhs_ty, &rhs_ty, "assignment", span);
-            self.check_assign_mut(ctx, lhs, span);
+            self.check_assignment_target(ctx, lhs, span);
             self.record_value_use(ctx, rhs, ValueUse::Move);
             return Type::Unit;
         }
@@ -934,13 +934,13 @@ impl TypeChecker<'_> {
                     )
                     .is_some()
             {
-                self.check_assign_mut(ctx, lhs, span);
+                self.check_assignment_target(ctx, lhs, span);
                 return Type::Unit;
             }
             let result_ty =
                 self.check_binary_types(ctx, (lhs, rhs), base_op, (&lhs_ty, &rhs_ty), span);
             self.expect_assignable(&lhs_ty, &result_ty, "assignment", span);
-            self.check_assign_mut(ctx, lhs, span);
+            self.check_assignment_target(ctx, lhs, span);
             self.record_value_use(ctx, rhs, ValueUse::Move);
             return Type::Unit;
         }

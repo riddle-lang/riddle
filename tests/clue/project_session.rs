@@ -350,3 +350,49 @@ fn project_session_invalidates_proc_macro_overlays() {
     assert!(second.source.source.contains("generated () -> i32 {2}"));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn session_tracks_manifest_width_and_invalidates_cached_diagnostics() {
+    let root = temp_root("target-width");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/main.rid"),
+        "fun main() { let value = 4294967296usize; }",
+    )
+    .unwrap();
+    let mut session = ProjectSession::default();
+    for (target, narrow) in [("i686", true), ("x86_64", false), ("i686", true)] {
+        fs::write(
+            root.join("Clue.toml"),
+            format!("[package]\nname = \"app\"\n[build]\ntarget = \"{target}-pc-windows-msvc\"\n"),
+        )
+        .unwrap();
+        let check = |session: &mut ProjectSession| {
+            clue::check_project_with_session(
+                &root,
+                &HashMap::new(),
+                CompileOptions {
+                    use_std: false,
+                    pointer_width_bits: if narrow { 64 } else { 32 },
+                },
+                session,
+            )
+            .unwrap()
+        };
+        let first = check(&mut session);
+        assert_eq!(
+            first
+                .result
+                .type_result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E0011"),
+            narrow,
+            "{target}: {:?}",
+            first.result.type_result.diagnostics
+        );
+        let cached = check(&mut session);
+        assert!(Arc::ptr_eq(&first.result, &cached.result));
+    }
+    let _ = fs::remove_dir_all(root);
+}

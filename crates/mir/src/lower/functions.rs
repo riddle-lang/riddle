@@ -271,9 +271,14 @@ impl LowerCtx<'_> {
             if let Some(name) = self.lambda_functions.get(&(body_id, expr_id)) {
                 (name.clone(), false)
             } else {
-                self.lambda_counter += 1;
-                let name =
-                    self.qualify_current_symbol(format!("__riddle_lambda_{}", self.lambda_counter));
+                // Definitions inserted before the REPL main can introduce
+                // other lambdas. A saved closure must retain its own symbol.
+                let name = if self.in_repl_main() {
+                    format!("__riddle_repl_lambda_{}", u32::from(expr_id.into_raw()))
+                } else {
+                    self.lambda_counter += 1;
+                    self.qualify_current_symbol(format!("__riddle_lambda_{}", self.lambda_counter))
+                };
                 self.lambda_functions
                     .insert((body_id, expr_id), name.clone());
                 (name, true)

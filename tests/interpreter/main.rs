@@ -278,10 +278,12 @@ fn interpreter_float_to_int_cast_saturates() {
             println!("{}", -1e300 as i32);
             println!("{}", (0.0 / 0.0) as i32);
             println!("{}", 2.9 as i32);
+            println!("{}", 9223372036854775808.0f64 as i64);
+            println!("{}", 18446744073709551616.0f64 as u64);
             0
         }
         "#,
-        "2147483647\n-2147483648\n0\n2\n",
+        "2147483647\n-2147483648\n0\n2\n9223372036854775807\n18446744073709551615\n",
     );
 }
 
@@ -1874,4 +1876,67 @@ fn interpreter_block_value_owns_the_moved_buffer() {
         }
         "#;
     assert_ok(source, "abc\n");
+}
+
+#[test]
+fn named_fields_evaluate_in_source_order_and_store_in_layout_order() {
+    assert_ok(
+        r#"
+        struct Pair { x: i32, y: i32 }
+        struct Mixed { n: i32, ok: bool }
+        enum Event { Item { x: i32, y: i32 } }
+        fun mark(n: i32) -> i32 { println!("{}", n); n }
+        fun main() -> i32 {
+            let p = Pair { y: mark(2), x: mark(1) };
+            let m = Mixed { ok: true, n: 7 };
+            let e = Event::Item { y: mark(4), x: mark(3) };
+            let v = match e { Event::Item { x, y } => x * 10 + y };
+            println!("{} {} {} {}", p.x * 10 + p.y, m.n, m.ok, v);
+            0
+        }
+    "#,
+        "2\n1\n4\n3\n12 7 true 34\n",
+    );
+}
+
+#[test]
+fn interpreter_enforces_entry_and_function_signatures() {
+    for source in [
+        "fun main(x: i32) -> i32 { x }",
+        "fun main() -> bool { true }",
+        "fun helper() {}",
+    ] {
+        let (result, _, _) = run(source);
+        assert!(result.unwrap_err().contains("main"), "{source}");
+    }
+    assert_ok("fun main() {}", "");
+    assert_eq!(run("fun main() -> i32 { -1 }").0, Ok(-1));
+    let result = pipeline::compile_for_interpretation("fun main(x: i32) -> i32 { x }", "test.rid");
+    let mut session = interpreter::Session::new(
+        &result.mir_module.unwrap(),
+        result.source_files,
+        &Config::default(),
+    );
+    for args in [vec![], vec![interpreter::Val::Int(1); 2]] {
+        assert!(matches!(
+            session.call("main", args),
+            Err(interpreter::Trap::Abort { .. })
+        ));
+    }
+}
+
+#[test]
+fn min_and_max_keep_the_previous_winner() {
+    assert_ok(
+        r#"
+        use crate::std::iter::IntoIterator;
+        fun main() -> i32 {
+            let lo = crate::std::iter::min([2, 1, 4, 3].into_iter());
+            let hi = crate::std::iter::max([1, 4, 3, 2].into_iter());
+            println!("{} {}", lo.unwrap_or(0), hi.unwrap_or(0));
+            0
+        }
+    "#,
+        "1 4\n",
+    );
 }

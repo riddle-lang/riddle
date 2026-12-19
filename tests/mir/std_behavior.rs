@@ -776,6 +776,8 @@ fn generic_bound_dispatch_compiles_and_runs() {
                                 let is_smaller = value.lt(&current);
                                 if is_smaller {
                                     best = Option::Some(value);
+                                } else {
+                                    best = Option::Some(current);
                                 }
                             },
                             Option::None => { best = Option::Some(value); },

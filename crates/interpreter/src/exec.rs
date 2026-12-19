@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use la_arena::{Idx, RawIdx};
-use mir::func::Function;
+use mir::func::{Function, ReplSlot};
 use mir::instr::{BinOp, CastOp, CmpOp, ConstValue, Inst, InstKind, Terminator, UnOp};
 use mir::module::Module;
 use mir::source_map::SourceFile;
@@ -120,6 +120,15 @@ pub(crate) struct Interpreter {
     next_handle: u64,
     depth: usize,
     max_depth: usize,
+    struct_defs: Vec<std::sync::Arc<mir::types::StructDef>>,
+    repl: Option<ReplState>,
+}
+
+struct ReplState {
+    /// The one-off expression echo is not part of the next compilation.
+    completed: usize,
+    values: HashMap<ReplSlot, Val>,
+    slots: Vec<u32>,
 }
 
 /// One activation frame: register file indexed by `Value` number, plus
@@ -142,24 +151,13 @@ impl Interpreter {
         rng_seed: u64,
         max_depth: usize,
     ) -> Self {
-        let mut functions = Vec::with_capacity(module.function_order.len());
-        let mut index = HashMap::new();
-        let mut types = HashMap::new();
-        for fid in &module.function_order {
-            let function = Rc::new(module.functions[*fid].clone());
-            let function_types = Rc::new(value_types(&function));
-            let new_id = Idx::from_raw(RawIdx::from_u32(functions.len() as u32));
-            functions.push(function);
-            index.insert(module.functions[*fid].name.clone(), new_id);
-            types.insert(new_id, function_types);
-        }
-        Self {
-            functions,
-            index,
-            types,
+        let mut interpreter = Self {
+            functions: Vec::new(),
+            index: HashMap::new(),
+            types: HashMap::new(),
             mem: Memory::new(),
-            source_files,
-            module_name: module.name.clone(),
+            source_files: Vec::new(),
+            module_name: String::new(),
             args,
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -169,7 +167,100 @@ impl Interpreter {
             next_handle: 1,
             depth: 0,
             max_depth,
+            struct_defs: Vec::new(),
+            repl: None,
+        };
+        interpreter.load_module(module, source_files);
+        interpreter
+    }
+
+    /// Compilations contain the entire session. Function pointers in memory
+    /// refer to symbols, so only the latest code and type definitions are needed.
+    pub fn load_module(&mut self, module: &Module, source_files: Vec<SourceFile>) {
+        self.functions.clear();
+        self.types.clear();
+        self.index.clear();
+        for fid in &module.function_order {
+            let function = Rc::new(module.functions[*fid].clone());
+            let id = Idx::from_raw(RawIdx::from_u32(self.functions.len() as u32));
+            self.index.insert(function.name.clone(), id);
+            self.types.insert(id, Rc::new(value_types(&function)));
+            self.functions.push(function);
         }
+        self.module_name.clone_from(&module.name);
+        self.struct_defs.clone_from(&module.struct_defs);
+        self.source_files = source_files;
+    }
+
+    /// Resume after the permanent prefix, or at the final cleanup block on
+    /// session exit. One input can append multiple top-level statements.
+    pub fn run_repl(&mut self, finishing: bool, echo: bool) -> Result<(), Trap> {
+        if finishing && self.repl.is_none() {
+            return Ok(());
+        }
+        let fid = self
+            .index
+            .get("main")
+            .copied()
+            .ok_or_else(|| Trap::Internal("REPL main missing".into()))?;
+        let function = self.function(fid).clone();
+        let checkpoints = &function.repl_checkpoints;
+        let mut frame = Frame {
+            regs: vec![Val::Unit; function.next_value as usize],
+            homes: HashMap::new(),
+            slots: Vec::new(),
+        };
+        let mut start = function.entry;
+        let completed = self.repl.as_ref().map_or(0, |state| state.completed);
+        if let Some(saved) = &self.repl {
+            let checkpoint = if finishing {
+                checkpoints.last()
+            } else {
+                completed
+                    .checked_sub(1)
+                    .and_then(|index| checkpoints.get(index))
+            }
+            .ok_or_else(|| Trap::Internal("REPL checkpoint missing".into()))?;
+            for (slot, value) in &checkpoint.values {
+                frame.regs[value.0 as usize] = saved
+                    .values
+                    .get(slot)
+                    .cloned()
+                    .ok_or_else(|| Trap::Internal(format!("REPL binding missing: {slot:?}")))?;
+            }
+            start = checkpoint.block;
+        }
+        if let Some(saved) = self.repl.take() {
+            frame.slots = saved.slots;
+        }
+        let stop = checkpoints
+            .last()
+            .filter(|_| !finishing && checkpoints.len() > completed);
+        let types = self.types[&fid].clone();
+        let result = self.run_frame(
+            &types,
+            &function,
+            &mut frame,
+            Vec::new(),
+            start,
+            stop.map(|point| point.block),
+        );
+        if let Some(stop) = stop
+            && result.is_ok()
+        {
+            self.repl = Some(ReplState {
+                completed: checkpoints.len() - usize::from(echo),
+                values: stop
+                    .values
+                    .iter()
+                    .map(|&(slot, value)| (slot, frame.regs[value.0 as usize].clone()))
+                    .collect(),
+                slots: frame.slots,
+            });
+        } else {
+            self.mem.release_slots(&frame.slots);
+        }
+        result.map(|_| ())
     }
 
     /// Allocates a fresh host stream handle.
@@ -182,7 +273,15 @@ impl Interpreter {
 
     /// Runs `main`, returning its exit code.
     pub fn run_main(&mut self) -> Result<i32, Trap> {
-        let result = self.call("main", Vec::new())?;
+        let fid = self.index.get("main").copied().ok_or_else(|| Trap::Abort {
+            message: "program has no `main` function".into(),
+        })?;
+        self.function(fid)
+            .validate_entry()
+            .map_err(|message| Trap::Abort {
+                message: message.into(),
+            })?;
+        let result = self.call_idx(fid, Vec::new())?;
         match result {
             Val::Int(bits) => Ok(bits as u32 as i32),
             _ => Ok(0),
@@ -230,6 +329,16 @@ impl Interpreter {
         // — which needs `&mut self` for memory — never clones the instruction
         // stream the way a direct `self.functions[fid]` borrow would force.
         let function = self.function(fid).clone();
+        if function.params.len() != args.len() {
+            return Err(Trap::Abort {
+                message: format!(
+                    "`{}` expects {} arguments, got {}",
+                    function.name,
+                    function.params.len(),
+                    args.len()
+                ),
+            });
+        }
         let next_value = function.next_value as usize;
         let mut frame = Frame {
             regs: vec![Val::Unit; next_value],
@@ -237,7 +346,7 @@ impl Interpreter {
             slots: Vec::new(),
         };
 
-        let result = self.run_frame(fid, &types, &function, &mut frame, args);
+        let result = self.run_frame(&types, &function, &mut frame, args, function.entry, None);
         // Storage for this activation's locals goes back to the arena on every
         // exit, including traps. Promoted heap blocks and interned text are not
         // listed in `slots`, so they keep living past the return.
@@ -247,18 +356,22 @@ impl Interpreter {
 
     fn run_frame(
         &mut self,
-        fid: Idx<Function>,
         types: &[Type],
         function: &Function,
         frame: &mut Frame,
         args: Vec<Val>,
+        start: BlockId,
+        stop: Option<BlockId>,
     ) -> Result<Val, Trap> {
         for (param, arg) in function.params.iter().zip(args) {
             frame.regs[param.value.0 as usize] = arg;
         }
 
-        let mut block = function.entry;
+        let mut block = start;
         loop {
+            if Some(block) == stop {
+                return Ok(Val::Unit);
+            }
             let (insts, terminator, start_value) = {
                 let b = &function.blocks[block];
                 (&b.insts, &b.terminator, b.start_value)
@@ -289,7 +402,7 @@ impl Interpreter {
                 }
                 Terminator::Branch(target) => {
                     let target = *target;
-                    self.transfer_phis(frame, fid, block, target);
+                    Self::transfer_phis(frame, function, block, target);
                     block = target;
                 }
                 Terminator::CondBranch(cond, then_block, else_block) => {
@@ -301,7 +414,7 @@ impl Interpreter {
                         }
                     };
                     let target = if decided { *then_block } else { *else_block };
-                    self.transfer_phis(frame, fid, block, target);
+                    Self::transfer_phis(frame, function, block, target);
                     block = target;
                 }
                 Terminator::Return(value) => {
@@ -320,8 +433,8 @@ impl Interpreter {
 
     /// Copies phi inputs across the edge `from → target`, matching the C
     /// backend's per-edge phi assignments.
-    fn transfer_phis(&self, frame: &mut Frame, fid: Idx<Function>, from: BlockId, target: BlockId) {
-        let block = &self.function(fid).blocks[target];
+    fn transfer_phis(frame: &mut Frame, function: &Function, from: BlockId, target: BlockId) {
+        let block = &function.blocks[target];
         let start = block.start_value;
         for (offset, inst) in block.insts.iter().enumerate() {
             let InstKind::Phi(entries) = &inst.kind else {
@@ -1214,11 +1327,10 @@ fn float_to_int(number: f64, int_ty: IntTy, width: u32) -> u64 {
     } else {
         (0, (1i128 << width) - 1)
     };
-    // Clamping through f64 is exact: every in-range integer is exactly
-    // representable, and out-of-range values clamp to the endpoints.
+    // The upper endpoint can round up to the first out-of-range float.
     let clamped = if number < min as f64 {
         min
-    } else if number > max as f64 {
+    } else if number >= max as f64 {
         max
     } else {
         number as i128

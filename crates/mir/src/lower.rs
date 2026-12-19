@@ -47,6 +47,31 @@ pub fn lower_hir<S: BuildHasher>(
     gc_enabled: bool,
     package_names: &[String],
 ) -> Module {
+    lower_hir_for_repl(
+        hir,
+        source,
+        type_result,
+        escape_result,
+        moved_exprs,
+        gc_enabled,
+        package_names,
+        false,
+    )
+}
+
+/// Lowers a module with optional resumable statement boundaries in `main`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn lower_hir_for_repl<S: BuildHasher>(
+    hir: &HirFile,
+    source: &str,
+    type_result: &TypeCheckResult,
+    escape_result: &EscapeResult,
+    moved_exprs: &HashSet<(BodyId, ExprId), S>,
+    gc_enabled: bool,
+    package_names: &[String],
+    repl: bool,
+) -> Module {
     let method_impls = hir
         .item_tree
         .impls
@@ -70,6 +95,7 @@ pub fn lower_hir<S: BuildHasher>(
         })
         .collect();
     let mut ctx = LowerCtx {
+        repl,
         hir,
         source,
         type_result,
@@ -180,6 +206,7 @@ pub fn lower_hir<S: BuildHasher>(
 }
 
 struct LowerCtx<'a> {
+    repl: bool,
     hir: &'a HirFile,
     source: &'a str,
     type_result: &'a TypeCheckResult,
@@ -397,6 +424,14 @@ struct LoweringState {
 }
 
 impl LowerCtx<'_> {
+    fn in_repl_main(&self) -> bool {
+        self.repl
+            && self.current_lambda.is_none()
+            && self
+                .current_function
+                .is_some_and(|fid| self.hir.item_tree.functions[fid].name.0 == "main")
+    }
+
     fn take_lowering_state(&mut self) -> LoweringState {
         LoweringState {
             expr_cache: std::mem::take(&mut self.expr_cache),

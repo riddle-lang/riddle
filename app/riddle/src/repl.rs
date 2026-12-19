@@ -1,13 +1,9 @@
 //! Session-based REPL engine, independent of any line-editor.
 //!
-//! Feed lines to [`Session::eval`]; each call recompiles the session source
-//! against the bundled standard library and interprets it with the MIR
-//! interpreter. Output is replayed on every evaluation (the whole program
-//! reruns), so only the bytes past the previous run's output are reported
-//! as new — this requires deterministic programs, which is also how the
-//! C backend behaves.
+//! Each input recompiles the accepted source for static checks. The interpreter
+//! retains the suspended main frame and executes only newly appended statements.
 
-use interpreter::{Session as RunSession, Trap, Val};
+use interpreter::{Session as RunSession, Trap};
 use riddlec::pipeline::{self, CompileResult};
 
 /// Result of feeding one logical input to the session.
@@ -43,6 +39,7 @@ pub struct Session {
     /// Statement lines inside the generated `main`.
     statements: Vec<String>,
     last_mir: Option<String>,
+    runtime: Option<RunSession>,
 }
 
 const HELP: &str = "commands: :help  :reset  :mir  :quit | \
@@ -54,10 +51,8 @@ impl Default for Session {
     }
 }
 
-/// Prefix marking the one-off value echo inside program output: the
-/// expression evaluator prints `println!("\0r{:?}", expr)` and carves the
-/// value out of stdout after this marker. `\0` survives Riddle's escape
-/// decoding as a NUL byte and effectively never collides with user output.
+/// Separates the one-off Debug echo of the already evaluated binding
+/// from any output produced by its initializer.
 const VALUE_MARKER: &str = "\u{0}r";
 
 /// Path shown in panic locations for REPL-evaluated code.
@@ -70,6 +65,7 @@ impl Session {
             definitions: String::new(),
             statements: Vec::new(),
             last_mir: None,
+            runtime: None,
         }
     }
 
@@ -123,10 +119,11 @@ impl Session {
             "help" | "?" => Ok(Outcome::Notice(HELP.to_string())),
             "quit" | "exit" | "q" => Ok(Outcome::Quit),
             "reset" => {
+                let output = self.finish()?;
                 self.definitions.clear();
                 self.statements.clear();
                 self.last_mir = None;
-                Ok(Outcome::Notice("session reset".to_string()))
+                Ok(Outcome::Notice(format!("{output}session reset")))
             }
             "mir" => Ok(Outcome::Notice(self.last_mir.clone().unwrap_or_else(
                 || "no compiled program yet; evaluate something first".to_string(),
@@ -158,7 +155,7 @@ impl Session {
 
     fn compile(&self, body: &str) -> Result<CompileResult, Reject> {
         let source = self.source_with_body(body);
-        let result = pipeline::compile_for_interpretation(&source, SOURCE_NAME);
+        let result = pipeline::compile_for_repl(&source, SOURCE_NAME);
         if result.success() {
             Ok(result)
         } else {
@@ -172,9 +169,12 @@ impl Session {
             self.definitions.push('\n');
         }
         self.definitions.push_str(line);
-        if let Err(error) = self.compile("") {
-            self.definitions = saved;
-            return Err(error);
+        match self.compile(&self.statements.join("\n")) {
+            Ok(result) => self.load(result),
+            Err(error) => {
+                self.definitions = saved;
+                return Err(error);
+            }
         }
         Ok(Outcome::Defined)
     }
@@ -196,113 +196,115 @@ impl Session {
         };
         statements.push(format!("    {statement}"));
         let body = statements.join("\n");
-        self.compile(&body)?;
+        let result = self.compile(&body)?;
+        let output = self.execute(result, false)?;
         self.statements = statements;
-        Ok(Outcome::Bound)
+        if output.is_empty() {
+            Ok(Outcome::Bound)
+        } else {
+            Ok(Outcome::Evaluated(output))
+        }
     }
 
     fn eval_expression(&mut self, expression: &str) -> Result<Outcome, Reject> {
-        // Evaluate as `println!("\0r{:?}", expr)` so the value renders
-        // through the same Debug machinery the C backend uses; the marker
-        // lets us separate the echoed value from replayed program output.
-        // The println is a one-off suffix — it must NOT join the journal,
-        // or every later evaluation would re-print it (only
-        // `let __ = expr` persists, including its side effects).
+        let (expression, _) = split_trailing_comment(expression);
+        let expression = expression.trim_end().trim_end_matches(';');
+        let statement = format!("    let __ = ({expression});");
         let mut statements = self.statements.clone();
-        statements.push(format!("    println!(\"\\0r{{:?}}\", {expression});"));
+        statements.push(statement.clone());
+        statements.push("    println!(\"\\0r{:?}\", __);".to_string());
         let body = statements.join("\n");
-        match self.compile(&body) {
-            Ok(result) => self.run_expression(result, expression),
-            // Expressions of type `!` (panic, exit, …) cannot take the
-            // Debug-echo form; evaluate them as the tail of a Unit `main`
-            // so the trap surfaces at runtime instead.
-            Err(diagnostics) => self.run_terminating_expression(expression, diagnostics),
-        }
-    }
-
-    fn run_terminating_expression(
-        &mut self,
-        expression: &str,
-        first_error: Reject,
-    ) -> Result<Outcome, Reject> {
-        let mut statements = self.statements.clone();
-        statements.push(format!("    {expression}"));
-        let body = statements.join("\n");
-        let source = self.source_with_unit_main(&body);
-        let result = pipeline::compile_for_interpretation(&source, SOURCE_NAME);
-        if !result.success() {
-            // Not a terminating expression after all; report the original
-            // diagnostics.
-            return Err(first_error);
-        }
-        let module = result.mir_module.expect("successful compile produced MIR");
-        let source_files = result.source_files;
-        let mut run = RunSession::new(&module, source_files, &interpreter::Config::default());
-        match run.call("main", Vec::new()) {
-            Ok(Val::Unit) => Ok(Outcome::Evaluated(String::new())),
-            Ok(_) => Err(Reject::Internal(
-                "terminating expression returned a value".to_string(),
-            )),
-            Err(trap) => {
-                let mut rendered = run.take_stderr();
-                trap.render(&mut rendered);
-                Err(Reject::Runtime(
-                    String::from_utf8_lossy(&rendered).into_owned(),
-                ))
-            }
-        }
-    }
-
-    fn run_expression(
-        &mut self,
-        result: CompileResult,
-        expression: &str,
-    ) -> Result<Outcome, Reject> {
-        let module = result.mir_module.expect("successful compile produced MIR");
-
-        let source_files = result.source_files;
-        let mut run = RunSession::new(&module, source_files, &interpreter::Config::default());
-        let value = run.call("main", Vec::new());
-        let stdout = run.take_stdout();
-        let stderr = run.take_stderr();
-        match value {
-            Ok(Val::Int(_)) => {
-                let text = String::from_utf8_lossy(&stdout).into_owned();
-                let (replayed, echoed) = match text.find(VALUE_MARKER) {
-                    Some(index) => (
-                        text[..index].to_string(),
-                        text[index + VALUE_MARKER.len()..].to_string(),
-                    ),
-                    None => (text, String::new()),
-                };
-                self.statements
-                    .push(format!("    let __ = ({expression});"));
-                self.last_mir = Some(format!("{module}"));
-                let mut output = replayed;
-                // Suppress the echo when it is just `()` (no Debug output
-                // worth repeating, e.g. `println!` calls as expressions).
-                if echoed != "()\n" {
-                    output.push_str(&echoed);
+        let result = match self.compile(&body) {
+            Ok(result) => result,
+            Err(first_error) => {
+                // A diverging expression cannot implement Debug. Execute it as
+                // the tail of main, resuming after the accepted statements.
+                let mut statements = self.statements.clone();
+                statements.push(format!("    {expression}"));
+                let source = self.source_with_unit_main(&statements.join("\n"));
+                let result = pipeline::compile_for_repl(&source, SOURCE_NAME);
+                if !result.success() {
+                    return Err(first_error);
                 }
-                Ok(Outcome::Evaluated(output))
+                let output = self.execute(result, false)?;
+                self.statements.clear();
+                self.runtime = None;
+                return Ok(Outcome::Evaluated(output));
             }
-            Ok(_) => Err(Reject::Internal(
-                "main returned a non-integer value".to_string(),
-            )),
-            Err(trap) => {
-                let mut rendered = stderr;
-                trap.render(&mut rendered);
-                Err(Reject::Runtime(
-                    String::from_utf8_lossy(&rendered).into_owned(),
-                ))
+        };
+        let text = self.execute(result, true)?;
+        self.statements.push(statement);
+        let output = match text.rsplit_once(VALUE_MARKER) {
+            Some((output, "()\n")) => output.to_string(),
+            Some((output, value)) => format!("{output}{value}"),
+            None => text,
+        };
+        Ok(Outcome::Evaluated(output))
+    }
+
+    fn load(&mut self, result: CompileResult) {
+        let module = result.mir_module.expect("successful compile produced MIR");
+        self.last_mir = Some(format!("{module}"));
+        match &mut self.runtime {
+            Some(runtime) => runtime.load_module(&module, result.source_files),
+            None => {
+                self.runtime = Some(RunSession::new(
+                    &module,
+                    result.source_files,
+                    &interpreter::Config::default(),
+                ));
             }
         }
+    }
+
+    fn execute(&mut self, result: CompileResult, echo: bool) -> Result<String, Reject> {
+        self.load(result);
+        let runtime = self.runtime.as_mut().expect("loaded interpreter");
+        let result = runtime.resume_repl(echo);
+        let mut output = runtime.take_stdout();
+        output.extend(runtime.take_stderr());
+        if let Err(trap) = result {
+            trap.render(&mut output);
+            // A trap may have consumed existing owners or mutated borrowed
+            // storage. Start a fresh frame while keeping accepted definitions.
+            self.runtime = None;
+            self.statements.clear();
+            output.extend_from_slice(b"REPL bindings cleared after runtime failure\n");
+            return Err(Reject::Runtime(
+                String::from_utf8_lossy(&output).into_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output).into_owned())
+    }
+
+    /// Drops live session values and returns their final output.
+    pub fn finish(&mut self) -> Result<String, Reject> {
+        let Some(mut runtime) = self.runtime.take() else {
+            return Ok(String::new());
+        };
+        let result = runtime.finish_repl();
+        let mut output = runtime.take_stdout();
+        output.extend(runtime.take_stderr());
+        self.statements.clear();
+        if let Err(trap) = result {
+            trap.render(&mut output);
+            return Err(Reject::Runtime(
+                String::from_utf8_lossy(&output).into_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output).into_owned())
     }
 
     /// The rendered MIR of the last accepted program, if any.
     #[must_use]
     pub fn last_mir(&self) -> Option<&str> {
         self.last_mir.as_deref()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.finish();
     }
 }
 
@@ -323,6 +325,7 @@ pub fn run_session(lines: &mut dyn Iterator<Item = String>, out: &mut dyn std::i
         }
         match session.eval(&input) {
             Ok(Outcome::Quit) => {
+                write_finish(&mut session, out);
                 return false;
             }
             Ok(Outcome::Notice(notice)) => {
@@ -348,7 +351,16 @@ pub fn run_session(lines: &mut dyn Iterator<Item = String>, out: &mut dyn std::i
             }
         }
     }
+    write_finish(&mut session, out);
     true
+}
+
+fn write_finish(session: &mut Session, out: &mut dyn std::io::Write) {
+    let text = match session.finish() {
+        Ok(text)
+        | Err(Reject::Diagnostics(text) | Reject::Runtime(text) | Reject::Internal(text)) => text,
+    };
+    write!(out, "{text}").ok();
 }
 
 fn render_diagnostics(source: &str, result: &CompileResult) -> String {
@@ -489,7 +501,7 @@ pub fn trap_exit_code(trap: &Trap) -> u8 {
                 134
             }
         }
-        Trap::ProcessExit(code) => (*code).max(0) as u8,
+        Trap::ProcessExit(code) => *code as u8,
         Trap::StackOverflow { .. } | Trap::Internal(_) => 101,
     }
 }
@@ -621,5 +633,118 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("2\n"), "output: {text}");
         assert!(!text.contains("6\n"), "nothing after :quit: {text}");
+    }
+
+    #[test]
+    fn initializers_and_mutations_run_once_across_definitions() {
+        let outcomes = evaluate(&[
+            r#"let mut x = { println!("init"); 20 }"#,
+            r#"{ x += 1; println!("changed"); x }"#,
+            "fun twice(n: i32) -> i32 { n * 2 }",
+            "twice(x)",
+            "x",
+        ]);
+        assert_eq!(
+            outcomes,
+            vec![
+                Outcome::Evaluated("init\n".into()),
+                Outcome::Evaluated("changed\n21\n".into()),
+                Outcome::Defined,
+                Outcome::Evaluated("42\n".into()),
+                Outcome::Evaluated("21\n".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn accepted_input_never_replays_file_writes() {
+        let path = std::env::temp_dir().join(format!(
+            "riddle-repl-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut session = Session::new();
+        let file = path.to_string_lossy().replace('\\', "/");
+        let line = format!(r#"let wrote = crate::std::fs::write("{file}", "first")"#);
+        session.eval(&line).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        std::fs::write(&path, "changed outside the REPL").unwrap();
+        session.eval("1 + 2").unwrap();
+        session.finish().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "changed outside the REPL"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn multiple_statements_and_closures_resume_after_new_definitions() {
+        let outcomes = evaluate(&[
+            r#"let n = 40; let m = { println!("once"); 2 };"#,
+            "let add = move [ -> n + m]",
+            "fun unrelated() -> i32 { let f = [ -> 5 ]; f() }",
+            "add()",
+        ]);
+        assert_eq!(outcomes[0], Outcome::Evaluated("once\n".into()));
+        assert_eq!(outcomes[1], Outcome::Bound);
+        assert_eq!(outcomes[3], Outcome::Evaluated("42\n".into()));
+    }
+
+    #[test]
+    fn repl_retains_references_and_heap_values() {
+        let outcomes = evaluate(&[
+            "use crate::std::vector::Vector;",
+            "let mut v: Vector<i32> = Vector::new()",
+            "v.push(8)",
+            "let r = v.get(0usize).unwrap_or(&0)",
+            "fun read(n: &i32) -> i32 { *n }",
+            "read(r)",
+            r#"let s = String::from_str("kept")"#,
+            r#"s.as_str() == "kept""#,
+        ]);
+        assert_eq!(outcomes[5], Outcome::Evaluated("8\n".into()));
+        assert_eq!(outcomes[7], Outcome::Evaluated("true\n".into()));
+    }
+
+    #[test]
+    fn reset_and_eof_run_destructors_exactly_once() {
+        let input = [
+            "struct Guard { n: i32 }",
+            r#"impl crate::std::ops::Drop for Guard { fun drop(&mut self) { println!("drop {}", self.n); } }"#,
+            "let a = Guard { n: 3 }",
+            "let b = a",
+            "b.n",
+        ];
+        for reset in [true, false] {
+            let mut lines = input
+                .into_iter()
+                .chain(reset.then_some(":reset"))
+                .map(str::to_string);
+            let mut out = Vec::new();
+            assert!(run_session(&mut lines, &mut out));
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(out.matches("drop 3").count(), 1, "{out}");
+            assert!(out.contains("3\ndrop 3\n"), "{out}");
+        }
+    }
+
+    #[test]
+    fn runtime_failure_clears_bindings_but_keeps_definitions() {
+        let mut session = Session::new();
+        session.eval("fun answer() -> i32 { 42 }").unwrap();
+        session.eval("let x = answer()").unwrap();
+        assert!(
+            matches!(session.eval("let y = 1 / (x - 42)"), Err(Reject::Runtime(text)) if text.contains("bindings cleared"))
+        );
+        assert!(matches!(session.eval("x"), Err(Reject::Diagnostics(_))));
+        assert_eq!(
+            session.eval("answer()").unwrap(),
+            Outcome::Evaluated("42\n".into())
+        );
+        assert_eq!(trap_exit_code(&Trap::ProcessExit(-1)), 255);
     }
 }

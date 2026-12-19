@@ -2,7 +2,7 @@ use la_arena::Arena;
 
 use crate::block::Block;
 use crate::instr::{Inst, Terminator};
-use crate::types::Type;
+use crate::types::{IntTy, Type};
 use crate::value::{BlockId, Value};
 
 /// An MIR function — a control-flow graph made of basic blocks.
@@ -20,6 +20,23 @@ pub struct Function {
 
     /// Global counter for the next unreserved Value number.
     pub next_value: u32,
+    /// Statement boundaries and live storage used by incremental REPL execution.
+    pub repl_checkpoints: Vec<ReplCheckpoint>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplCheckpoint {
+    pub block: BlockId,
+    pub values: Vec<(ReplSlot, Value)>,
+}
+
+/// Register numbers change after a new compilation. Local pattern IDs and
+/// the order of the main scope's drop slots are stable for an unchanged prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReplSlot {
+    Binding(hir::body::PatternBindingId),
+    DropPlace(usize),
+    DropFlag(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -47,7 +64,22 @@ impl Function {
             is_c_export: false,
             uses_c_string_abi: false,
             next_value: 0,
+            repl_checkpoints: Vec::new(),
         }
+    }
+
+    /// Checks the process entry ABI shared by native and interpreted runs.
+    pub fn validate_entry(&self) -> Result<(), &'static str> {
+        if !self.params.is_empty() {
+            return Err("the main function cannot take parameters");
+        }
+        if !matches!(
+            self.ret_type,
+            Type::Unit | Type::Never | Type::Int(IntTy::I32)
+        ) {
+            return Err("the main function must return i32, () or !");
+        }
+        Ok(())
     }
 
     /// Add a parameter and return its Value.

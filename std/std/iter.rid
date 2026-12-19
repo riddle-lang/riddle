@@ -662,6 +662,8 @@ pub fun min<I, T>(mut iterator: I) -> Option<T> where I: Iterator<Item = T>, T: 
                         let is_smaller = value.lt(&current);
                         if is_smaller {
                             best = Option::Some(value);
+                        } else {
+                            best = Option::Some(current);
                         }
                     },
                     Option::None => {
@@ -687,6 +689,8 @@ pub fun max<I, T>(mut iterator: I) -> Option<T> where I: Iterator<Item = T>, T: 
                         let is_larger = value.gt(&current);
                         if is_larger {
                             best = Option::Some(value);
+                        } else {
+                            best = Option::Some(current);
                         }
                     },
                     Option::None => {

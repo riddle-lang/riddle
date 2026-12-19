@@ -679,7 +679,7 @@ fn c_tuple_comparison_is_lowered_elementwise() {
             }
         }
 
-        fun main() -> bool {
+        fun compare() -> bool {
             let left: (i32, i32) = (1, 2);
             let right: (i32, i32) = (1, 2);
             left == right
@@ -726,7 +726,7 @@ fn c_composite_comparison_dispatches_element_trait_impls() {
             }
         }
 
-        fun main() -> bool {
+        fun compare() -> bool {
             let left: (Point, i32) = (Point { value: 1 }, 2);
             let right: (Point, i32) = (Point { value: 1 }, 2);
             left == right
@@ -756,7 +756,7 @@ fn c_array_comparison_is_lowered_elementwise() {
             }
         }
 
-        fun main() -> bool {
+        fun compare() -> bool {
             let left: [i32; 2] = [1, 2];
             let right: [i32; 2] = [1, 2];
             left == right
@@ -1704,7 +1704,7 @@ fn c_backend_emits_string_externs() {
             fun str_byte(s: &str, idx: usize) -> u8;
         }
 
-        fun main() -> u8 {
+        fun read_byte() -> u8 {
             let s: &str = "abc";
             let _len = str_len(s);
             return unsafe { str_byte(s, 1usize) };
@@ -2771,4 +2771,19 @@ fn c_backend_publishes_gc_layout_descriptors() {
             "descriptor {symbol} must be declared and used:\n{generated}"
         );
     }
+}
+
+#[test]
+fn c_entry_signature_is_checked_even_without_runtime_calls() {
+    for source in [
+        "fun main(n: i32) -> i32 { n }",
+        "fun main() -> bool { true }",
+    ] {
+        let error = CBackend::new().compile(&lower(source)).unwrap_err();
+        assert!(error.contains("main"), "{error}");
+    }
+    let generated = CBackend::new()
+        .compile(&lower("fun main() -> ! { loop {} }"))
+        .unwrap();
+    assert!(generated.contains("int main"), "{generated}");
 }

@@ -100,6 +100,41 @@ impl CBackend {
             && (function.package.is_none() || function.generic_instance)
     }
 
+    /// Unused private std functions still introduce linker dependencies at
+    /// -O0. Follow calls and function pointers from all externally visible
+    /// definitions so a custom runtime only needs the shims actually used.
+    fn reachable_functions<'a>(&self, module: &'a Module) -> HashSet<&'a str> {
+        let functions = module
+            .function_order
+            .iter()
+            .map(|&fid| &module.functions[fid])
+            .filter(|function| self.should_emit(function))
+            .map(|function| (function.name.as_str(), function))
+            .collect::<HashMap<_, _>>();
+        let mut pending = functions
+            .values()
+            .copied()
+            .filter(|function| !self.is_static(function) || function.name == "main")
+            .collect::<Vec<_>>();
+        let mut reachable = HashSet::new();
+        while let Some(function) = pending.pop() {
+            if !reachable.insert(function.name.as_str()) {
+                continue;
+            }
+            for (_, block) in function.blocks.iter() {
+                for inst in &block.insts {
+                    if let InstKind::Call(FuncRef::Local(name), _)
+                    | InstKind::FunctionRef(FuncRef::Local(name)) = &inst.kind
+                        && let Some(callee) = functions.get(name.as_str())
+                    {
+                        pending.push(*callee);
+                    }
+                }
+            }
+        }
+        reachable
+    }
+
     fn ensure(&mut self, v: Value) {
         let idx = v.0 as usize;
         if idx >= self.names.len() {
@@ -166,10 +201,11 @@ impl Backend for CBackend {
         self.emit_module_prelude(module, &mut out);
         Self::emit_type_declarations(module, &mut out);
         self.emit_gc_descriptors(module, &mut out);
-        self.emit_function_declarations(module, &mut out)?;
+        let reachable = self.reachable_functions(module);
+        self.emit_function_declarations(module, &reachable, &mut out)?;
         for &fid in &module.function_order {
             let function = &module.functions[fid];
-            if !self.should_emit(function) {
+            if !reachable.contains(function.name.as_str()) {
                 continue;
             }
             self.compile_function(function, &mut out)?;
@@ -405,10 +441,18 @@ impl CBackend {
         }
     }
 
-    fn emit_function_declarations(&self, module: &Module, out: &mut String) -> Result<(), String> {
+    fn emit_function_declarations(
+        &self,
+        module: &Module,
+        reachable: &HashSet<&str>,
+        out: &mut String,
+    ) -> Result<(), String> {
         // Forward declarations
         for &fid in &module.function_order {
             let func = &module.functions[fid];
+            if self.is_static(func) && !reachable.contains(func.name.as_str()) {
+                continue;
+            }
             let ret = c_return_type(func);
             let params: Vec<String> = func
                 .params
@@ -497,15 +541,15 @@ impl CBackend {
     }
 
     fn emit_runtime_main(&self, module: &Module, out: &mut String) -> Result<(), String> {
-        if self.needs_runtime
-            && let Some(main) = module
-                .function_order
-                .iter()
-                .map(|fid| &module.functions[*fid])
-                .find(|function| function.name == "main" && self.should_emit(function))
+        if let Some(main) = module
+            .function_order
+            .iter()
+            .map(|fid| &module.functions[*fid])
+            .find(|function| function.name == "main" && self.should_emit(function))
         {
-            if !main.params.is_empty() {
-                return Err("runtime-backed `main` cannot take parameters".into());
+            main.validate_entry()?;
+            if !self.needs_runtime {
+                return Ok(());
             }
             let user_main = self.c_function_name("main")?;
             // Always initialize process arguments: `std::env::args` may be
@@ -625,7 +669,7 @@ impl CBackend {
                 return Err(format!("block {} has no terminator", block.into_raw()));
             }
             Terminator::Return(value) => {
-                if func.name == "main" && matches!(func.ret_type, Type::Unit) {
+                if func.name == "main" && matches!(func.ret_type, Type::Unit | Type::Never) {
                     writeln!(out, "  return 0;").unwrap();
                 } else if matches!(func.ret_type, Type::Unit | Type::Never | Type::Void) {
                     writeln!(out, "  return;").unwrap();
@@ -1922,7 +1966,7 @@ fn fresh_c(ctr: &mut u64, prefix: &str) -> String {
 }
 
 fn c_return_type(func: &Function) -> String {
-    if func.name == "main" && matches!(func.ret_type, Type::Unit) {
+    if func.name == "main" && matches!(func.ret_type, Type::Unit | Type::Never) {
         "int".into()
     } else {
         c_callable_return_type(&func.ret_type)
